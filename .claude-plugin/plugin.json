@@ -1,0 +1,15 @@
+{
+  "name": "rettungsring",
+  "version": "0.1.0",
+  "description": "Eine Krabbe sichert deine Dateien, bevor Claude sie ändert, holt frühere Stände zurück und hält Befehle an, die etwas zerstören",
+  "author": { "name": "RON-000000" },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "zeitmaschine": { "type": "string", "title": "Zeitmaschine", "description": "an: Vor jeder Änderung durch Claude wird der Stand gesichert, /rettung holt ihn zurück", "default": "an", "options": ["an", "aus"] },
+    "bremse": { "type": "string", "title": "Bremse", "description": "an: Befehle, die etwas zerstören, gehen immer zuerst an dich", "default": "an", "options": ["an", "aus"] },
+    "tage": { "type": "number", "title": "Tage aufbewahren", "description": "Ältere Stände werden beim Start gelöscht. Behalten werden höchstens 50 pro Projekt", "default": 7 },
+    "bewegung": { "type": "string", "title": "Bewegung", "description": "aus: die Krabbe steht still", "default": "an", "options": ["an", "aus"] },
+    "lieblingskrabbe": { "type": "string", "title": "Lieblingskrabbe", "description": "Nur für diese Mod: Code aus dem Krabben-Studio. Leer: die Lieblingskrabbe aller Mods, sonst eine mit Südwester", "default": "" }
+  }
+}

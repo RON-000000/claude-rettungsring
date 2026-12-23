@@ -1,0 +1,8 @@
+{
+  "name": "claude-rettungsring",
+  "description": "Rettungsring: holt Dateien zurück und hält zerstörende Befehle an",
+  "owner": { "name": "RON-000000" },
+  "plugins": [
+    { "name": "rettungsring", "source": "./", "description": "Eine Zeitmaschine für deine Dateien und eine Bremse vor zerstörenden Befehlen" }
+  ]
+}
