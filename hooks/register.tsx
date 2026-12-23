@@ -5,13 +5,14 @@ import type { Detail, Stand, View } from '../types'
 import { figure, shellOf } from './figure'
 import { INK, LIFEGUARD, SAVING, STOPPING } from './look'
 import { inside, nameOf } from './paths'
-import { lossesOf, someOf } from './probe'
+import { short } from './brake'
+import { lossesOf, sizeText, someOf } from './probe'
 import { favoriteOf, readFavorite } from './shared'
-import { closeAll, endTurn, forgetOpens, herePlaces, inLine, isMainActive, isWorking, newId, openIds, protect, readAhead, sessionOf, startTurn, touchOf } from './turns'
+import { closeAll, endTurn, firstWords, forgetOpens, herePlaces, inLine, isMainActive, isWorking, newId, openIds, protect, readAhead, sessionOf, startTurn, touchOf } from './turns'
 import type { Touch } from './turns'
-import { allVaults, changesIn, diffOf, expire, planOf, removeVault, restore, standsOf } from './vault'
+import { allVaults, busyIn, changesIn, diffOf, dropForeign, isLeftover, expire, planOf, removeVault, restore, roomOf, squeeze, standsOf } from './vault'
 import type { Vault } from './vault'
-import { countText, LABELS, MARK, planParts, reasonText, standText, timeText } from './words'
+import { BUSY, countText, LABELS, MARK, planParts, reasonText, standText, timeText } from './words'
 
 const PANE = 'rettungsring'
 const MAX_ROWS = 60
@@ -22,12 +23,19 @@ const stands = atom({ plugin: 'rettungsring', key: 'stands' } as const, [], { sh
 const view = atom({ plugin: 'rettungsring', key: 'view' } as const, { kind: 'liste' }, { shape: 'view-1' })
 const notice = atom({ plugin: 'rettungsring', key: 'notice' } as const, '')
 const isBusy = atom({ plugin: 'rettungsring', key: 'isBusy' } as const, false)
+const room = atom({ plugin: 'rettungsring', key: 'room' } as const, { kb: 0, vaults: 0 }, { shape: 'room-1' })
 const shared = atom({ plugin: 'rettungsring', key: 'favorite' } as const, '')
 
 let vaults = new Map<string, Vault>()
 let offset = 0
 let hasPane = false
 let hasTold = false
+/** Whether this turn has said already that something stayed out. */
+let hasToldLeft = false
+let lastClean = 0
+/** Calls the brake has put to the person, by their id. */
+const braked = new Set<string>()
+const WORKING = 'Claude arbeitet gerade. Warte, bis die Antwort fertig ist, dann'
 
 const plainError = (error: unknown) => String(error instanceof Error ? error.message : error).slice(0, 160)
 
@@ -38,13 +46,38 @@ async function refresh($: EngineInterface): Promise<Stand[]> {
   offset = minutes ? (minutes[1] === '-' ? -1 : 1) * (Number(minutes[2]) * 60 + Number(minutes[3])) * 60_000 : 0
   const here = (await allVaults($, p.base)).filter(v => inside(p.root, v.root) || inside(v.root, p.root) || vaults.has(v.dir))
   vaults = new Map(here.map(v => [v.dir, v]))
-  const all = await Promise.all(here.map(async v => (await standsOf($, v).catch(() => [])).map((s): Stand => ({
+  const now = await $.clock.now()
+  const own = await sessionOf($)
+  const all = await Promise.all(here.map(async v => { const busy = await busyIn($, v, now, own); return (await standsOf($, v).catch(() => [])).map((s): Stand => ({
     vault: v.dir, id: s.id, project: nameOf(v.root), at: s.before.at, prompt: s.before.prompt, kind: s.before.kind, isWhole: s.before.mode === 'ganz',
-    notes: [...s.before.notes, ...(s.after?.notes ?? []), ...(s.after?.tooBig.length ? [`Zu gross geworden: ${s.after.tooBig.join(', ')}`] : [])], ...(s.after ? { files: s.after.files } : {}),
-  }))))
+    notes: [...s.before.notes, ...(s.after?.notes ?? []), ...(s.after?.tooBig.length ? [`Zu gross geworden: ${s.after.tooBig.join(', ')}`] : [])], ...(s.after ? { files: s.after.files } : busy.includes(s.id) ? { isElsewhere: true } : {}),
+  })) }))
   const list = all.flat().sort((a, b) => b.at - a.at || b.id.localeCompare(a.id)).slice(0, 200)
   await update($, stands, () => list)
   return list
+}
+
+/** Weighs all vaults together. Takes a moment, so only where the person looks. */
+async function measure($: EngineInterface): Promise<void> {
+  const { base } = await herePlaces($)
+  const [kb, all] = await Promise.all([roomOf($, base), allVaults($, base)])
+  const leftovers = (await leftoversOf($)).length
+  await update($, room, () => ({ kb: all.length ? kb ?? 0 : 0, vaults: all.length, leftovers }))
+}
+
+/** What an earlier version kept of throwaway and system folders. */
+async function leftoversOf($: EngineInterface) {
+  const [p, now] = [await herePlaces($), await $.clock.now()]
+  const all = await allVaults($, p.base)
+  const isOne = await Promise.all(all.map(v => isLeftover($, v, p, now).catch(() => false)))
+  return all.filter((_, i) => isOne[i])
+}
+
+/** Whether another session is at work in one of these vaults. */
+async function isBusyIn($: EngineInterface, dirs: readonly string[]): Promise<boolean> {
+  const [now, own] = [await $.clock.now(), await sessionOf($)]
+  const all = await Promise.all(dirs.map(dir => busyIn($, { dir, root: '', kind: 'ordner' }, now, own)))
+  return all.some(ids => ids.length > 0)
 }
 
 /** Runs one step of the pane in line with the snapshots, and says so where it fails. */
@@ -78,27 +111,31 @@ async function showStand($: EngineInterface, dir: string, id: string, open = '')
   await update($, view, () => ({ kind: 'stand' as const, detail }))
 }
 
-async function askRestore($: EngineInterface, dir: string, id: string, only: string): Promise<void> {
-  if (isWorking()) return void (await update($, notice, () => 'Claude arbeitet gerade. Warte, bis die Antwort fertig ist, dann geht das Zurückholen.'))
+async function askRestore($: EngineInterface, dir: string, id: string, only: string, isAll = false): Promise<void> {
+  if (isWorking()) return void (await update($, notice, () => `${WORKING} geht das Zurückholen.`))
   const v = vaults.get(dir)
   const p = await herePlaces($)
-  const work = v && (await planOf($, v, id, only, await sessionOf($), p.base))
+  const work = v && (await planOf($, v, id, only, await sessionOf($), p.base, isAll))
   if (!work) return gone($)
-  if (!planParts(work.plan).length && !work.plan.blocked.length) return void (await update($, notice, () => (only ? 'Diese Datei ist schon so wie damals.' : 'Alles ist schon so wie damals.')))
-  await update($, view, () => ({ kind: 'plan' as const, plan: work.plan }))
+  if (!planParts(work.plan).length && !work.plan.blocked.length && !work.plan.later?.length) return void (await update($, notice, () => (only ? 'Diese Datei ist schon so wie damals.' : 'Alles ist schon so wie damals.')))
+  const isOther = await isBusyIn($, [dir])
+  await update($, view, () => ({ kind: 'plan' as const, plan: work.plan, isBusy: isOther }))
 }
 
-async function doRestore($: EngineInterface): Promise<void> {
+async function doRestore($: EngineInterface, isAnyway: boolean): Promise<void> {
   const now = await read($, view)
   if (now.kind !== 'plan') return
-  if (isWorking()) return void (await update($, notice, () => 'Claude arbeitet gerade. Warte, bis die Antwort fertig ist, dann geht das Zurückholen.'))
+  if (isWorking()) return void (await update($, notice, () => `${WORKING} geht das Zurückholen.`))
+  const isOther = await isBusyIn($, [now.plan.vault])
+  // One that began after the plan was shown is told of first.
+  if (isOther && !isAnyway) return void (await update($, view, () => ({ ...now, isBusy: true })))
   const v = vaults.get(now.plan.vault)
   if (!v) return gone($)
   const p = await herePlaces($)
   const done = await restore($, v, now.plan, { ...(await newId($)), session: await sessionOf($), base: p.base })
   if (!done) return gone($)
   if ('changed' in done) {
-    await update($, view, () => ({ kind: 'plan' as const, plan: done.changed }))
+    await update($, view, () => ({ kind: 'plan' as const, plan: done.changed, isBusy: isOther }))
     return void (await update($, notice, () => 'Inzwischen hat sich etwas geändert. Das hier ist der neue Plan, bestätige ihn nochmals.'))
   }
   await update($, view, () => ({ kind: 'liste' as const }))
@@ -106,32 +143,71 @@ async function doRestore($: EngineInterface): Promise<void> {
   await update($, notice, () => (done.failed.length ? `${countText(done.done)} zurückgeholt. Nicht geklappt hat: ${someOf(done.failed).join(', ')}` : `${countText(done.done)} zurückgeholt. Der Stand von vorher steht zuoberst, damit kannst du es rückgängig machen.`))
 }
 
+/** Asks before the states of every project go. */
+async function askTidy($: EngineInterface): Promise<void> {
+  const all = await allVaults($, (await herePlaces($)).base)
+  if (!all.length) return void (await update($, notice, () => 'Es gibt nichts aufzuräumen.'))
+  const counts = await Promise.all(all.map(async v => (await standsOf($, v).catch(() => [])).length))
+  await update($, view, () => ({ kind: 'leeren' as const, vaults: all.map(v => v.dir), count: counts.reduce((sum, n) => sum + n, 0), isAll: true }))
+}
+
+/** The person said yes: each one is looked at once more before it goes. */
+async function dropLeftovers($: EngineInterface): Promise<string> {
+  if (isWorking()) return `${WORKING} lassen sich die Stände löschen.`
+  const p = await herePlaces($)
+  let dropped = 0
+  for (const v of await leftoversOf($)) if (await dropForeign($, v, p, await $.clock.now()).catch(() => false)) dropped += 1
+  forgetOpens()
+  await update($, view, () => ({ kind: 'liste' as const }))
+  await refresh($)
+  await measure($)
+  return dropped === 1 ? '1 alte Sicherung ist gelöscht.' : `${dropped} alte Sicherungen sind gelöscht.`
+}
+
 async function askWipe($: EngineInterface): Promise<void> {
   const list = await refresh($)
   const dirs = [...new Set(list.map(s => s.vault))]
   if (!dirs.length) return void (await update($, notice, () => 'Hier gibt es keine Stände zu löschen.'))
-  await update($, view, () => ({ kind: 'leeren' as const, vaults: dirs, count: list.length }))
+  const isOther = await isBusyIn($, dirs)
+  await update($, view, () => ({ kind: 'leeren' as const, vaults: dirs, count: list.length, isBusy: isOther }))
 }
 
-async function doWipe($: EngineInterface, dirs: readonly string[]): Promise<string> {
-  if (isWorking()) return 'Claude arbeitet gerade. Warte, bis die Antwort fertig ist, dann lassen sich die Stände löschen.'
-  for (const dir of dirs) { const v = vaults.get(dir); if (v) await removeVault($, v) }
+async function doWipe($: EngineInterface, dirs: readonly string[], o: { isAnyway?: boolean; isAll?: boolean } = {}): Promise<string> {
+  if (isWorking()) return `${WORKING} lassen sich die Stände löschen.`
+  if (!o.isAnyway && !o.isAll && (await isBusyIn($, dirs))) {
+    await update($, view, now => (now.kind === 'leeren' ? { ...now, isBusy: true } : now))
+    return `${BUSY} Es wurde nichts gelöscht.`
+  }
+  const known = new Map((await allVaults($, (await herePlaces($)).base)).map(v => [v.dir, v]))
+  let kept = 0
+  for (const dir of dirs) {
+    const v = known.get(dir)
+    if (!v) continue
+    if (o.isAll && (await isBusyIn($, [dir]))) kept += 1
+    else await removeVault($, v)
+  }
   forgetOpens()
   await update($, view, () => ({ kind: 'liste' as const }))
   await refresh($)
+  if (hasPane) await measure($)
+  if (o.isAll) return kept ? `Aufgeräumt, bis auf ${kept === 1 ? '1 Ordner, in dem' : `${kept} Ordner, in denen`} gerade eine andere Sitzung arbeitet.` : 'Alle Stände aller Projekte sind gelöscht.'
   return 'Alle Stände dieses Projekts sind gelöscht.'
 }
 
 async function openPane($: EngineInterface): Promise<boolean> {
   if (!(await $.session.surfaces()).length) return false
   hasPane = true
+  void measure($).catch(() => undefined)
   return (await $.ui.open({ id: PANE, title: 'Rettungsring' }).catch(() => undefined))?.isPlaced === true
 }
 
 /** Before a tool runs. Whatever goes wrong here is told once and never stops the tool. */
-async function guard($: EngineInterface, touch: Touch, isAgent: boolean): Promise<void> {
+async function guard($: EngineInterface, touch: Touch, isAgent: boolean, o: { call?: string; renewAs?: string }): Promise<void> {
   try {
-    await inLine(() => protect($, touch, isAgent))
+    const left = await inLine(() => protect($, touch, isAgent, o))
+    if (!left.length || hasToldLeft) return
+    hasToldLeft = true
+    $.ui.toast(`Rettungsring: ${left.length === 1 ? '1 Ordner in diesem Befehl ist' : `${left.length} Ordner in diesem Befehl sind`} nicht gesichert.`)
   } catch (error) {
     $.ui.log(`Rettungsring: ${plainError(error)}`, { to: 'debug' })
     if (hasTold) return
@@ -150,7 +226,9 @@ async function settle($: EngineInterface): Promise<void> {
 async function cleanUp($: EngineInterface, days: number): Promise<void> {
   const p = await herePlaces($)
   const now = await $.clock.now()
+  lastClean = now
   for (const v of await allVaults($, p.base)) await inLine(() => expire($, v, now, days)).catch(() => undefined)
+  await squeeze($, p, now, inLine)
 }
 
 async function unwarn($: EngineInterface, id: string) { return update($, warnings, all => (all.some(w => w.id === id) ? all.filter(w => w.id !== id) : all)) }
@@ -166,6 +244,7 @@ export const register: Register = (on, options) => {
     await update($, warnings, () => [])
     await update($, isBusy, () => false)
     void readFavorite($).then(code => update($, shared, () => code)).catch(() => undefined)
+    lastClean = await $.clock.now()
     if (keeps) $.clock.after(15_000, () => void cleanUp($, days).catch(() => undefined))
     return next(e)
   })
@@ -196,6 +275,7 @@ export const register: Register = (on, options) => {
     on('turn.start', async ($, e, next) => {
       if (e.agentId) return next(e)
       startTurn(e.text)
+      hasToldLeft = false
       void readFavorite($).then(code => update($, shared, () => code)).catch(() => undefined)
       // What a sub-agent left open belongs to the turn before.
       void inLine(async () => { await closeAll($); await readAhead($) }).catch(() => undefined)
@@ -205,11 +285,12 @@ export const register: Register = (on, options) => {
       if (!e.agentId) endTurn()
       else if (isMainActive()) return next(e)
       await settle($).catch(() => undefined)
+      if ((await $.clock.now()) - lastClean > 3_600_000) $.clock.after(1000, () => void cleanUp($, days).catch(() => undefined))
       return next(e)
     })
     on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit', 'Bash', 'Monitor', 'mcp__terminal__run_in_terminal'] }, async ($, e, next) => {
       const touch = touchOf(e.tool, e as unknown as Record<string, unknown>)
-      if (touch) await guard($, touch, e.agentId !== undefined)
+      if (touch) await guard($, touch, e.agentId !== undefined, { call: e.tool_use_id })
       return next(e)
       // Keeping a state is a help, no gate: where it fails the tool runs as it would without it.
     }).catch(($, e, next) => next(e))
@@ -225,6 +306,7 @@ export const register: Register = (on, options) => {
       const reason = reasonText(losses, e.approver !== undefined)
       if (e.approver === undefined) return { ...verdict, decision: 'deny' as const, reason }
       const id = e.tool_use_id
+      if (id) braked.add(id)
       if (id) await update($, warnings, all => [...all.filter(w => w.id !== id && !w.isTest), { id, losses, isTest: false }].slice(-5))
       return { ...verdict, decision: 'ask' as const, reason: verdict.decision === 'ask' && verdict.reason ? `${reason} ${verdict.reason}` : reason }
       // Not knowing is no yes: the call goes to the person, and a no from beneath stays a no.
@@ -233,14 +315,18 @@ export const register: Register = (on, options) => {
       return verdict.decision === 'deny' ? verdict : { ...verdict, decision: 'ask' as const, reason: 'Rettungsring konnte diesen Befehl nicht prüfen. Schau ihn dir an, bevor du ihn erlaubst.' }
     })
     // The answer is given once the tool runs, or once the call has ended without it.
-    on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
+    on('tool.run', { tool: ['Bash', 'Monitor', 'mcp__terminal__run_in_terminal'] }, async ($, e, next) => {
       void unwarn($, e.tool_use_id).catch(() => undefined)
+      // What this turn has made so far is in no state yet, and the command is about to destroy some of it.
+      const touch = braked.delete(e.tool_use_id) && keeps ? touchOf(e.tool, e as unknown as Record<string, unknown>) : undefined
+      if (touch && 'command' in touch) await guard($, touch, e.agentId !== undefined, { call: e.tool_use_id, renewAs: firstWords(short(touch.command)) })
       return next(e)
     }).catch(($, e, next) => next(e))
     on('tool.call', { tool: ['Bash', 'Monitor', 'mcp__terminal__run_in_terminal'] }, async ($, e, next) => {
       try {
         return await next(e)
       } finally {
+        braked.delete(e.tool_use_id)
         void unwarn($, e.tool_use_id).catch(() => undefined)
       }
     }).catch(($, e, next) => next(e))
@@ -297,7 +383,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button, Code } = elements
-    const [list, now, say, busy, code, clock] = await Promise.all([read($, stands), read($, view), read($, notice), read($, isBusy), read($, shared), $.clock.now()])
+    const [list, now, say, busy, code, clock, space] = await Promise.all([read($, stands), read($, view), read($, notice), read($, isBusy), read($, shared), $.clock.now(), read($, room)])
     const outfit = favoriteOf(options.lieblingskrabbe, code)?.outfit ?? LIFEGUARD
     const local = clock + offset
     const running = openIds()
@@ -324,6 +410,7 @@ export const register: Register = (on, options) => {
       const { plan } = now
       const s = standOf(plan.vault, plan.id)
       const parts = planParts(plan)
+      const later = plan.later ?? []
       return (
         <Box flexDirection="column" gap={1}>
           {head(plan.only ? `${nameOf(`/${plan.only}`)} zurückholen?` : 'Diesen Stand zurückholen?', s ? `${s.project}, ${timeText(s.at + offset, local)}: ${s.prompt}` : '')}
@@ -340,9 +427,17 @@ export const register: Register = (on, options) => {
               {plan.blocked.slice(0, 50).map(b => <Text key={`blockiert:${b.path}`} dimColor wrap="wrap">{`${b.path}: ${b.why}`}</Text>)}
             </Box>
           )}
+          {later.length > 0 && (
+            <Box flexDirection="column">
+              <Text bold>{`Lässt ${countText(later.length)} so, erst nach diesem Zug geändert`}</Text>
+              {paths(later, INK.geändert)}
+            </Box>
+          )}
+          {now.isBusy && <Text key="besetzt" color="warning" wrap="wrap">{`${BUSY} Was sie gerade schreibt, kann dabei verloren gehen.`}</Text>}
           {parts.length > 0 && <Text dimColor wrap="wrap">Der jetzige Zustand dieser Dateien wird zuerst gesichert. Auch das Zurückholen lässt sich also rückgängig machen.</Text>}
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            {parts.length > 0 && <Button key="ja" variant="primary" onPress={() => step($, () => doRestore($))}>{LABELS.yes}</Button>}
+            {parts.length > 0 && <Button key="ja" variant="primary" onPress={() => step($, () => doRestore($, now.isBusy === true))}>{now.isBusy ? LABELS.anyway : LABELS.yes}</Button>}
+            {later.length > 0 && <Button key="spaetere" onPress={() => step($, () => askRestore($, plan.vault, plan.id, plan.only, true))}>{LABELS.later}</Button>}
             <Button key="nein" onPress={() => step($, () => showStand($, plan.vault, plan.id, plan.only))}>{LABELS.no}</Button>
           </Box>
           {wait}
@@ -353,11 +448,27 @@ export const register: Register = (on, options) => {
     if (now.kind === 'leeren') {
       return (
         <Box flexDirection="column" gap={1}>
-          {head(now.count === 1 ? 'Diesen einen Stand löschen?' : `Alle ${now.count} Stände löschen?`, [...new Set(list.map(s => s.project))].join(', '))}
+          {head(now.count === 1 ? 'Diesen einen Stand löschen?' : `Alle ${now.count} Stände löschen?`, now.isAll ? `aus allen Projekten, ${now.vaults.length === 1 ? '1 Ordner' : `${now.vaults.length} Ordner`}` : [...new Set(list.map(s => s.project))].join(', '))}
           {note}
+          {now.isBusy && <Text key="besetzt" color="warning" wrap="wrap">{BUSY}</Text>}
           <Text wrap="wrap">Deine Dateien bleiben, wie sie sind. Zurückholen lässt sich danach nichts mehr, und das Löschen der Stände ist endgültig.</Text>
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            <Button key="leeren-ja" variant="primary" onPress={() => step($, async () => { const said = await doWipe($, now.vaults); await update($, notice, () => said) })}>{LABELS.wipeYes}</Button>
+            <Button key="leeren-ja" variant="primary" onPress={() => step($, async () => { const said = await doWipe($, now.vaults, { isAnyway: now.isBusy === true, isAll: now.isAll === true }); await update($, notice, () => said) })}>{now.isBusy ? LABELS.anyway : LABELS.wipeYes}</Button>
+            <Button key="nein" onPress={() => update($, view, (): View => ({ kind: 'liste' }))}>{LABELS.no}</Button>
+          </Box>
+          {wait}
+        </Box>
+      )
+    }
+
+    if (now.kind === 'reste') {
+      return (
+        <Box flexDirection="column" gap={1}>
+          {head(now.count === 1 ? '1 alte Sicherung löschen?' : `${now.count} alte Sicherungen löschen?`, 'von temporären Ordnern, vom System und von Claude Code')}
+          {note}
+          <Text wrap="wrap">Eine frühere Version hat sie angelegt, heute entstehen dort keine mehr. Die Stände deiner Projekte bleiben. Das Löschen ist endgültig.</Text>
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            <Button key="reste-ja" variant="primary" onPress={() => step($, async () => { const said = await dropLeftovers($); await update($, notice, () => said) })}>{LABELS.leftoversYes}</Button>
             <Button key="nein" onPress={() => update($, view, (): View => ({ kind: 'liste' }))}>{LABELS.no}</Button>
           </Box>
           {wait}
@@ -428,9 +539,12 @@ export const register: Register = (on, options) => {
         ))}
         {list.length > MAX_ROWS && <Text dimColor>{`und ${list.length - MAX_ROWS} ältere`}</Text>}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="neu" onPress={() => step($, async () => void (await refresh($)))}>{LABELS.reload}</Button>
+          <Button key="neu" onPress={() => step($, async () => { await refresh($); await measure($) })}>{LABELS.reload}</Button>
           {list.length > 0 && <Button key="leeren" onPress={() => step($, () => askWipe($))}>{LABELS.wipe}</Button>}
+          {space.vaults > 0 && <Button key="aufraeumen" onPress={() => step($, () => askTidy($))}>{LABELS.tidy}</Button>}
+          {(space.leftovers ?? 0) > 0 && <Button key="reste" onPress={() => update($, view, (): View => ({ kind: 'reste', count: space.leftovers ?? 0 }))}>{LABELS.leftovers}</Button>}
         </Box>
+        {space.vaults > 0 && <Text key="speicher" dimColor wrap="wrap">{`Speicher: ${sizeText(space.kb)} in ${space.vaults === 1 ? '1 Ordner' : `${space.vaults} Ordnern`}, über alle Projekte`}</Text>}
         <Text dimColor wrap="wrap">Dateien mit Schlüsseln, wie .env, werden nie kopiert. Übersprungen werden auch node_modules, Build-Ordner, Caches, Filme, Ton, Archive und alles über 5 MB.</Text>
         {wait}
       </Box>

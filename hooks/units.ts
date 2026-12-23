@@ -4,7 +4,7 @@ import { dirOf, inside, isWide, join, MARKERS, nameOf } from './paths'
 
 /** What is kept as one: a repository, a project folder, a plain folder, or in a wide folder just the files at hand. */
 export type Unit = { root: string; kind: 'git' | 'projekt' | 'ordner' | 'einzeln' }
-export type Places = { home: string; /** The session's folder, every link followed. */ root: string; /** Where the states are kept. */ base: string; tmp: string }
+export type Places = { home: string; /** The session's folder, every link followed. */ root: string; /** Where the states are kept. */ base: string; /** Claude's own folder. */ config: string; tmp: string; /** Temp folders this machine and this session name. */ temps: string[] }
 
 /** Where a path really lies; for one that does not exist, its nearest folder decides. */
 export async function realPath($: EngineInterface, path: string): Promise<string> {
@@ -29,8 +29,12 @@ export async function realEntry($: EngineInterface, path: string): Promise<strin
 export async function placesOf($: EngineInterface): Promise<Places> {
   const [home, own, tmp] = await Promise.all([$.env.get('HOME').catch(() => undefined), $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined), $.env.get('TMPDIR').catch(() => undefined)])
   const root = (await $.session.root().catch(() => '')) || (await $.session.cwd())
+  const scratch = await $.session.info().then(info => info.scratchpadDir, () => undefined)
   const realHome = await realPath($, home || '/')
-  return { home: realHome, root: await realPath($, root), base: join(await realPath($, own || join(realHome, '.claude')), 'krabben/rettungsring'), tmp: tmp ? await realPath($, tmp.replace(/\/+$/, '')) : '' }
+  const config = await realPath($, own || join(realHome, '.claude'))
+  const real = async (dir: string | undefined) => (dir?.startsWith('/') && dir.replace(/\/+$/, '') ? realPath($, dir.replace(/\/+$/, '')) : '')
+  const realTmp = await real(tmp)
+  return { home: realHome, root: await realPath($, root), base: join(config, 'krabben/rettungsring'), config, tmp: realTmp, temps: [realTmp, await real(scratch)].filter(Boolean) }
 }
 
 /** The unit a real path belongs to. The nearest repository comes first, then the nearest project folder. */

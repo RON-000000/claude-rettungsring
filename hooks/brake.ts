@@ -5,13 +5,15 @@ import type { Cmd, Place, Read, Word } from './shell'
 type Base = { at: Place; isRemote: boolean; /** Commands earlier in the same line that may change files. */ hasWriter: boolean; /** One of them moves things. */ hasMove: boolean }
 export type Finding = Base & (
   | { kind: 'rm'; targets: Word[] }
-  | { kind: 'find'; args: string[] | undefined; label: string }
+  | { kind: 'find'; args: string[] | undefined; label: string; /** The paths go through a pipe that parts them at blanks. */ isSplit?: boolean }
   | { kind: 'piped'; label: string }
   | { kind: 'push'; how: 'force' | 'lease' | 'mirror' | 'delete'; where: string }
   | { kind: 'reset'; target: Word | undefined }
   | { kind: 'clean'; args: string[] | undefined }
   | { kind: 'discard'; paths: Word[] | 'all'; how: string }
   | { kind: 'branch'; names: Word[] }
+  | { kind: 'worktree'; path: Word }
+  | { kind: 'rsync'; args: Word[]; to: Word | undefined; isAway: boolean }
   | { kind: 'stash'; how: 'drop' | 'clear' }
   | { kind: 'db'; what: string; isLinked: boolean }
   | { kind: 'sqlfile'; file: Word; label: string }
@@ -85,6 +87,51 @@ function xargsOf(cmd: Cmd): Word[] {
   return cmd.words.slice(i)
 }
 
+/** The words of a command that may name something it changes: of a copy only where it goes, not what is merely read. */
+export function writtenOf(cmd: Cmd): Word[] {
+  const args = cmd.words.slice(1)
+  switch (baseName(text(cmd.words[0]))) {
+    case 'open': return []
+    case 'awk': case 'gawk': return args.some(w => /^(-i|--include|-i?inplace)/.test(w.text)) ? args : []
+    case 'cp': case 'ditto': return args.some(w => /^(-t|--target-directory)/.test(w.text)) ? args : positional(args).slice(-1)
+    case 'sips': { const at = args.findIndex(w => w.text === '--out' || w.text === '-o'); return at < 0 ? args : args.slice(at + 1, at + 2) }
+    case 'ffmpeg': return args.filter((_, i) => text(args[i - 1]) !== '-i')
+    default: return args
+  }
+}
+
+const isFindOption = (t: string) => /^-[HLPEXdsx]+$/.test(t)
+/** What a command deletes or moves away whole, projects of their own in it included: words, or the folder it runs in. */
+export function goingOf(cmd: Cmd): (Word | Place)[] {
+  const name = baseName(text(cmd.words[0]))
+  const args = cmd.words.slice(1)
+  if (name === 'rm') return hasFlag(args, 'r', '--recursive') || hasFlag(args, 'R') ? positional(args) : []
+  if (name === 'mv') return positional(args).slice(0, -1)
+  if (name === 'find') {
+    if (!args.some((w, i) => w.text === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(w.text) && baseName(text(args[i + 1])) === 'rm'))) return []
+    if (args.some((w, i) => text(args[i - 1]) === '-maxdepth' && Number(w.text) < 2)) return []
+    const from = args.findIndex(w => !isFindOption(w.text))
+    const to = args.findIndex((w, i) => i >= from && /^[-(!]/.test(w.text))
+    const tops = from < 0 ? [] : args.slice(from, to < 0 ? undefined : to)
+    return tops.length ? tops : [cmd.at]
+  }
+  // Only with the flag given twice does git go into other repositories.
+  if (name === 'git' && gitOf(cmd, at => at).sub === 'clean' && (args.map(w => (/^-[a-zA-Z]+$/.test(w.text) ? w.text : w.text === '--force' ? 'f' : '')).join('').match(/f/g) ?? []).length > 1) {
+    const at = args.findIndex(w => w.text === '-C')
+    return at < 0 ? [cmd.at] : args.slice(at + 1, at + 2)
+  }
+  return []
+}
+
+/** `find … | xargs rm`, as the find that would do the deleting itself. */
+export function pipedFind(cmd: Cmd): Cmd | undefined {
+  if (baseName(text(cmd.words[0])) !== 'xargs' || !cmd.from || baseName(text(cmd.from.words[0])) !== 'find') return undefined
+  const inner = xargsOf(cmd)
+  if (baseName(text(inner[0])) !== 'rm' || !inner.slice(1).every(w => w.text.startsWith('-') || w.text === '{}')) return undefined
+  const words = cmd.from.words.filter(w => !/^-print0?$/.test(w.text))
+  return { ...cmd.from, words: [...words, { text: '-delete', isUnknown: false }] }
+}
+
 const LOSSES: [RegExp, string][] = [
   [/\bdrop\s+(?:table|schema|database|materialized\s+view|column|owned)\b(?:\s+if\s+exists)?(?:\s+by)?\s*([\w."`]*)/gi, 'DROP'],
   [/\btruncate\b(?:\s+table)?(?:\s+only)?\s*([\w."`]*)/gi, 'TRUNCATE'],
@@ -153,8 +200,8 @@ function pastRunner(words: readonly Word[]): Word[] {
   return out
 }
 
-/** Where a find clause that runs or deletes stands, taken out, so that find only lists. */
-function listingOf(args: readonly Word[]): string[] | undefined {
+/** Where a find clause that runs or deletes stands, taken out, so that find only lists. Before a pipe it is what find prints. */
+function listingOf(args: readonly Word[], isPiped = false): string[] | undefined {
   if (args.some(w => w.isUnknown || w.isFresh || w.pattern !== undefined)) return undefined
   const out: string[] = []
   let hasDepth = false
@@ -167,11 +214,18 @@ function listingOf(args: readonly Word[]): string[] | undefined {
       i = end
     } else if (/^-(ok|okdir|fprint|fprint0|fprintf|fls|print|print0|printf|ls|files0-from)$/.test(t)) {
       if (!/^-print0?$/.test(t)) return undefined
+      if (isPiped) out.push('-print0')
     } else out.push(t)
+  }
+  if (isPiped && !out.includes('-print0')) {
+    const at = out.findIndex(t => (t.startsWith('-') && !isFindOption(t)) || t === '(' || t === '!')
+    // Without a print of its own find prints what the whole expression holds true for.
+    if (at < 0) out.push('-print0')
+    else out.splice(at, out.length, '(', ...out.slice(at), ')', '-print0')
   }
   if (hasDepth) {
     // -delete means -depth, and with it -prune has no say.
-    const at = out.findIndex((t, i) => (t.startsWith('-') && !/^-[HLPEXdsx]+$/.test(t)) || t === '(' || t === '!' || (i > 0 && t === ','))
+    const at = out.findIndex((t, i) => (t.startsWith('-') && !isFindOption(t)) || t === '(' || t === '!' || (i > 0 && t === ','))
     out.splice(at < 0 ? out.length : at, 0, '-depth')
   }
   return out
@@ -192,8 +246,13 @@ export function findingsOf(read: Read, src: string, join: Joiner): Finding[] {
       if (isRun || cmd.words.some(w => w.text === '-delete')) out.push({ ...base, kind: 'find', args: listingOf(cmd.words.slice(1)), label: short(cmd.words.map(w => w.text).join(' ')) })
     } else if (name === 'xargs' || name === 'parallel') {
       const inner = name === 'xargs' ? xargsOf(cmd) : cmd.words.slice(1)
-      if (baseName(text(inner[0])) === 'rm') out.push({ ...base, kind: 'piped', label: short(`${(cmd.from?.words ?? []).map(w => w.text).join(' ')} | xargs ${inner.map(w => w.text).join(' ')}`) })
-    } else if (name === 'git') out.push(...gitFindings(gitOf(cmd, join), base))
+      const label = short(`${(cmd.from?.words ?? []).map(w => w.text).join(' ')} | xargs ${inner.map(w => w.text).join(' ')}`)
+      const from = pipedFind(cmd) && cmd.from
+      const args = from && listingOf(from.words.slice(1), true)
+      if (from && args) out.push({ ...base, at: from.at, kind: 'find', args, label, isSplit: !cmd.words.some(w => /^(-0|--null|-\w*0)$/.test(w.text)) })
+      else if (baseName(text(inner[0])) === 'rm') out.push({ ...base, kind: 'piped', label })
+    } else if (name === 'rsync') out.push(...rsyncOf(cmd.words.slice(1), base))
+    else if (name === 'git') out.push(...gitFindings(gitOf(cmd, join), base))
     else out.push(...databaseOf(pastRunner(cmd.words), cmd, base))
     if (!isReading(cmd) && !['mkdir', 'touch', 'rm', 'git', 'xargs'].includes(name)) hasWriter = true
     if (name === 'git' && ['commit', 'checkout', 'switch', 'merge', 'pull', 'rebase', 'reset', 'restore', 'stash', 'apply', 'am', 'cherry-pick', 'mv'].includes(gitOf(cmd, at => at).sub)) hasWriter = true
@@ -209,6 +268,20 @@ function rmOf(words: readonly Word[], base: Base): Finding[] {
   if (!hasFlag(args, 'r', '--recursive') && !hasFlag(args, 'R')) return []
   const targets = positional(args).filter(w => !w.isFresh)
   return targets.length ? [{ ...base, kind: 'rm', targets }] : []
+}
+
+const isElsewhere = (w: Word) => /^rsync:\/\/|^[^/:]+:/.test(w.text)
+function rsyncOf(args: readonly Word[], base: Base): Finding[] {
+  if (!args.some(w => /^--del(ete(-\w+)*)?$/.test(w.text)) || args.some(w => w.text === '--no-delete') || hasFlag(args, 'n', '--dry-run')) return []
+  const to = positional(args).at(-1)
+  return [{ ...base, kind: 'rsync', args: [...args], to, isAway: to !== undefined && isElsewhere(to) }]
+}
+/** Words for a dry run that says what it finds, or undefined where one could reach another machine, start a program, write a file or print in a way of its own. */
+export function dryRsync(args: readonly Word[]): string[] | undefined {
+  if (args.some(w => w.isUnknown || w.isFresh || w.pattern !== undefined) || positional(args).some(isElsewhere)) return undefined
+  if (args.some(w => /^-[a-zA-Z]*[eM]|^--(rsh|rsync-path|log-file|write-batch|only-write-batch|read-batch|remote-option|daemon|config|password-file|out-format|log-format|info)/.test(w.text))) return undefined
+  const loud = args.map(w => w.text).filter(t => t !== '--quiet').map(t => (/^-[a-zA-Z]+$/.test(t) ? t.replace(/q/g, '') : t)).filter(t => t !== '-')
+  return ['--dry-run', '--itemize-changes', ...loud]
 }
 
 function gitFindings({ sub, args, at }: Git, from: Base): Finding[] {
@@ -239,6 +312,11 @@ function gitFindings({ sub, args, at }: Git, from: Base): Finding[] {
     if (args.some(w => w.text.startsWith('--pathspec-from-file'))) return [{ ...base, kind: 'discard', paths: 'all', how: 'git restore' }]
     const cut = args.filter((_, i) => !/^(-s|--source)$/.test(text(args[i - 1])))
     return [{ ...base, kind: 'discard', paths: positional(cut), how: 'git restore' }]
+  }
+  if (sub === 'rm') return hasFlag(args, 'f', '--force') && !hasFlag(args, 'n', '--dry-run', '--cached') ? [{ ...base, kind: 'discard', paths: rest, how: 'git rm' }] : []
+  if (sub === 'worktree') {
+    const path = positional(args.slice(1))[0]
+    return text(args[0]) === 'remove' && hasFlag(args, 'f', '--force') && path ? [{ ...base, kind: 'worktree', path }] : []
   }
   if (sub === 'switch') return hasFlag(args, 'f', '--force', '--discard-changes') ? [{ ...base, kind: 'discard', paths: 'all', how: 'git switch' }] : []
   if (sub === 'branch') return !hasFlag(args, 'r', '--remotes') && (hasFlag(args, 'D') || (hasFlag(args, 'd', '--delete') && hasFlag(args, 'f', '--force'))) ? [{ ...base, kind: 'branch', names: rest }] : []

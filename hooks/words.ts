@@ -8,14 +8,16 @@ export function timeText(local: number, now: number): string {
   const days = Math.floor(now / 86_400_000) - Math.floor(local / 86_400_000)
   return days === 0 ? `heute ${clock}` : days === 1 ? `gestern ${clock}` : `${d.getUTCDate()}.${d.getUTCMonth() + 1}. ${clock}`
 }
+export const BUSY = 'Eine andere Sitzung arbeitet gerade in diesem Ordner.'
 export const countText = (n: number) => (n === 1 ? '1 Datei' : `${n} Dateien`)
 
 export const LABELS = {
-  look: 'Ansehen', back: 'Zurück zur Liste', all: 'Ganzen Stand zurückholen', one: 'Diese Datei zurückholen', yes: 'Ja, zurückholen', no: 'Abbrechen',
-  reload: 'Neu laden', wipe: 'Alle Stände löschen', wipeYes: 'Ja, alle löschen', close: 'Schliessen',
+  look: 'Ansehen', back: 'Zurück zur Liste', all: 'Ganzen Stand zurückholen', one: 'Diese Datei zurückholen', yes: 'Ja, zurückholen', anyway: 'Trotzdem', later: 'Auch spätere Änderungen', no: 'Abbrechen',
+  reload: 'Neu laden', wipe: 'Alle Stände löschen', wipeYes: 'Ja, alle löschen', close: 'Schliessen', tidy: 'Alles aufräumen', leftovers: 'Alte Temp-Stände löschen', leftoversYes: 'Ja, löschen',
 } as const
 
 export function standText(s: Stand, isOpen: boolean): string {
+  if (s.isElsewhere) return 'läuft in einer anderen Sitzung'
   if (s.files === undefined) return isOpen ? 'läuft gerade' : 'nicht abgeschlossen'
   return s.kind === 'rettung' ? `${countText(s.files)} zurückgeholt` : `${countText(s.files)} geändert`
 }

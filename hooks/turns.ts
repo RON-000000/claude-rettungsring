@@ -1,13 +1,13 @@
 import type { EngineInterface } from 'claude-code'
 
-import { isReading, isReadOnly } from './brake'
-import { inside, join, relative, resolve } from './paths'
-import { expand, joinPlace } from './probe'
+import { goingOf, isReading, isReadOnly, pipedFind, writtenOf } from './brake'
+import { dirOf, foreignOf, inside, join, nameOf, relative, resolve, under } from './paths'
+import { expand, fixedOf, joinPlace, knownOf, someOf } from './probe'
 import { readShell } from './shell'
-import type { Cmd } from './shell'
-import { placesOf, realEntry, unitOf } from './units'
+import type { Cmd, Place, Word } from './shell'
+import { placesOf, realEntry, realPath, unitOf } from './units'
 import type { Places, Unit } from './units'
-import { begin, ensure, finish, SLOW, vaultOf, warm } from './vault'
+import { annotate, beat, begin, CROWDED, dropEmpty, ensure, finish, OUTSIDE, release, SLOW, vaultOf, warm } from './vault'
 import type { Open } from './vault'
 
 /** What a tool call is about to touch: files by name, or a shell line. */
@@ -60,71 +60,197 @@ export async function newId($: EngineInterface): Promise<{ id: string; at: numbe
   return { id: `${at.toString(36)}-${await sessionOf($)}-${count}`, at }
 }
 
+/** What a tool touches. `stood` are folders a command runs in, `going` paths it deletes or moves away, `cut` names beyond what is looked at. */
+type Named = { paths: string[]; stood: Set<string>; going: Set<string>; cut: string[] }
+const MAX_PATHS = 200
+const MAX_HITS = 100
+
 /** The paths a shell line names, and the folders it works in; those of commands that only read are left out. */
-async function pathsIn($: EngineInterface, command: string): Promise<string[]> {
-  const cwd = await $.session.cwd()
-  const [home, tmp] = await Promise.all([$.env.get('HOME').catch(() => undefined), $.env.get('TMPDIR').catch(() => undefined)])
-  const read = readShell(command, { cwd, vars: { HOME: home, TMPDIR: tmp } })
-  if (isReadOnly(read)) return []
+async function pathsIn($: EngineInterface, command: string): Promise<Named> {
+  const known = await knownOf($, command)
+  const read = readShell(command, known)
   const out = new Set<string>()
+  const stood = new Set<string>()
+  const going = new Set<string>()
+  const cut: string[] = []
+  if (isReadOnly(read)) return { paths: [], stood, going, cut: [] }
   const take = async (cmd: Cmd) => {
     if (cmd.isRemote) return
     const at = cmd.at.path
-    if (at !== undefined) out.add(at)
-    for (const w of [...cmd.words.slice(1), ...cmd.writes]) {
+    if (at !== undefined) { out.add(at); stood.add(at) }
+    const gone = new Set<Word | Place>(goingOf(cmd))
+    if (gone.has(cmd.at) && at !== undefined) going.add(at)
+    for (const w of [...writtenOf(cmd), ...cmd.writes]) {
       if (w.isUnknown || w.isFresh || w.text === '' || w.text.startsWith('-') || w.text.length > 500 || /[\n;(){}|]|:\/\//.test(w.text)) continue
       const path = joinPlace(cmd.at, { ...w, pattern: undefined } as never).path
       if (path === undefined) continue
-      if (w.pattern === undefined) out.add(path)
-      else for (const hit of ((await expand($, at ?? '/', w.pattern)) ?? []).slice(0, 100)) out.add(hit)
+      const all = w.pattern === undefined ? [path] : await expand($, at ?? '/', w.pattern)
+      if (w.pattern !== undefined && (!all || all.length > MAX_HITS)) {
+        // Too many to keep by name, or not to be worked out: then the folder it starts from, and where that is too wide it has to show.
+        const dir = resolve(at ?? '/', fixedOf(w.pattern))
+        if (await $.fs.exists(dir).catch(() => false)) {
+          out.add(dir)
+          if (gone.has(w)) going.add(dir)
+          cut.push(...(all?.slice(MAX_HITS) ?? [join(dir, '*')]))
+        }
+      }
+      for (const hit of (all ?? []).slice(0, MAX_HITS)) { out.add(hit); if (gone.has(w)) going.add(hit) }
     }
   }
-  for (const cmd of read.cmds) if (!isReading(cmd)) await take(cmd)
+  for (const cmd of read.cmds) {
+    if (!isReading(cmd)) await take(cmd)
+    const found = pipedFind(cmd)
+    if (found) await take(found)
+  }
   // A line that could not be read to its end may do anything where it starts.
-  if (read.isBroken) out.add(cwd)
-  return [...out].slice(0, 200)
+  if (read.isBroken && known.cwd !== undefined) { out.add(known.cwd); stood.add(known.cwd) }
+  const all = [...out]
+  return { paths: all.slice(0, MAX_PATHS), stood, going, cut: [...cut, ...all.slice(MAX_PATHS)] }
 }
 
-/** Keeps the state of every unit a tool is about to touch, once per turn. Never throws a tool off its way. */
-export async function protect($: EngineInterface, touch: Touch, isAgent: boolean): Promise<void> {
-  const paths = 'files' in touch ? touch.files.map(f => (f.startsWith('/') ? f : '')) : await pathsIn($, touch.command)
-  if ('files' in touch) { const cwd = await $.session.cwd(); touch.files.forEach((f, i) => { if (!paths[i]) paths[i] = resolve(cwd, f) }) }
-  if (!paths.length) return
+type Job = { unit: Unit; paths: string[]; going: string[]; isStood: boolean }
+// How long one command may wait for its states. Past it only the files it names are kept, and past twice that nothing more.
+const BUDGET = 8000
+const MAX_INNER = 20
+/** Repositories first, then projects, the session's own folder, and the plain folders from the outside in. */
+const rankOf = (unit: Unit, p: Places) => (unit.kind === 'git' ? 0 : unit.kind === 'projekt' ? 1 : unit.root === p.root ? 2 : 3)
+
+/**
+ * Keeps the state of every unit a tool is about to touch, once per turn. Never throws a tool off its way.
+ * `renewAs` closes what is open and starts anew under that name, for a command that destroys. Returns the folders that stayed out.
+ */
+export async function protect($: EngineInterface, touch: Touch, isAgent: boolean, o: { call?: string; renewAs?: string } = {}): Promise<string[]> {
+  const cwd = await $.session.cwd()
+  const named: Named = 'files' in touch ? { paths: touch.files.map(f => resolve(cwd, f)), stood: new Set(), going: new Set(), cut: [] } : await pathsIn($, touch.command)
+  if (!named.paths.length) return []
   const p = await herePlaces($)
-  const units = new Map<string, { unit: Unit; paths: string[] }>()
-  for (const path of paths) {
+  const session = await sessionOf($)
+  const started = await $.clock.now()
+  const jobs = new Map<string, Job>()
+  for (const path of named.paths) {
     const real = await realEntry($, path)
     if (inside(p.base, real) || /^\/(dev|proc|sys)(\/|$)/.test(real)) continue
-    const unit = await unitOf($, real, p)
+    const foreign = foreignOf(real, p)
+    if (foreign === 'temp' || (foreign && 'command' in touch)) continue
+    // Of a folder of the system or of Claude Code just the edited file.
+    const unit: Unit = foreign ? { root: dirOf(real), kind: 'einzeln' } : await unitOf($, real, p)
     // A shell word in a wide folder is as good as never a file of the person's, unless it is there.
     if (unit.kind === 'einzeln' && 'command' in touch && !(await $.fs.exists(real).catch(() => false))) continue
-    const known = units.get(unit.root)
-    if (known) known.paths.push(real)
-    else units.set(unit.root, { unit, paths: [real] })
+    const job: Job = jobs.get(unit.root) ?? { unit, paths: [], going: [], isStood: false }
+    jobs.set(unit.root, job)
+    job.paths.push(real)
+    if (named.going.has(path)) job.going.push(real)
+    job.isStood ||= named.stood.has(path)
   }
-  const session = await sessionOf($)
-  for (const { unit, paths: mine } of [...units.values()].slice(0, 8)) {
-    const v = await vaultOf(p.base, unit)
-    let open = opens.get(v.dir)
-    if (!open) {
-      const { id, at } = await newId($)
-      const label = isMain ? prompt : `Sub-Agent: ${prompt || 'im Hintergrund'}`
-      open = await begin($, v, { id, session, base: p.base, prompt: isAgent && !isMain ? label : prompt || 'Ohne Nachricht', kind: 'zug', at, why: slow.has(v.dir) ? SLOW : '' })
-      if (open.before.notes.some(n => n.startsWith(SLOW))) slow.add(v.dir)
-      opens.set(v.dir, open)
+
+  const queue = [...jobs.values()].sort((a, b) => rankOf(a.unit, p) - rankOf(b.unit, p) || a.unit.root.length - b.unit.root.length)
+  const seen = new Set(jobs.keys())
+  const used = new Set<Open>()
+  const left: string[] = []
+  const leave = (path: string) => { if (!left.includes(path)) left.push(path) }
+  let inner = 0
+  let failure: unknown
+  for (let job = queue.shift(); job; job = queue.shift()) {
+    try {
+      const open = await openFor($, job, p, { ...o, session, isAgent, spent: (await $.clock.now()) - started })
+      if (!open) { leave(job.unit.root); continue }
+      used.add(open)
+      const { root } = open.v
+      const missed = await ensure($, open, job.paths.map(path => relative(root, path)), 'files' in touch, p.base)
+      // What is over the limits and about to go has to show, for a state without it may well be dropped as unchanged.
+      for (const path of job.going) if (missed.includes(relative(root, path)) || (path === root && open.before.mode === 'einzeln')) leave(path)
+      // A project inside a folder that goes has a state of its own, and it goes with the folder.
+      for (const path of job.going) for (const rel of [...open.projects].sort((a, b) => a.length - b.length)) {
+        const at = join(root, rel)
+        if (seen.has(at) || !inside(path, at)) continue
+        seen.add(at)
+        inner += 1
+        const unit = inner > MAX_INNER ? undefined : await unitOf($, at, p)
+        if (unit?.root === at) queue.push({ unit, paths: [at], going: [at], isStood: false })
+        else leave(at)
+      }
+    } catch (error) {
+      // One folder that cannot be kept is no reason to leave out the others.
+      failure ??= error
     }
-    await ensure($, open, mine.map(path => relative(unit.root, path)), 'files' in touch, p.base)
   }
+  const whole = [...used].filter(open => open.before.mode !== 'einzeln').map(open => open.v.root)
+  for (const dir of new Set(named.cut.map(dirOf))) {
+    const real = left.length > 1000 ? dir : await realPath($, dir)
+    if (!foreignOf(real, p) && !inside(p.base, real) && !whole.some(root => inside(root, real)) && !left.includes(real)) left.push(real)
+  }
+  if (used.size) keepBeating($)
+  if (left.length) for (const open of used) await annotate($, open, `Im selben Befehl nicht gesichert: ${someOf(left.map(dir => (inside(open.v.root, dir) && dir !== open.v.root ? relative(open.v.root, dir) : nameOf(dir)))).join(', ')}`)
+  if (failure !== undefined) throw failure
+  return left
+}
+
+/** The open state a job belongs to, made now where there is none. Undefined where time has run out. */
+async function openFor($: EngineInterface, job: Job, p: Places, o: { call?: string; renewAs?: string; session: string; isAgent: boolean; spent: number }): Promise<Open | undefined> {
+  const { unit } = job
+  const v = await vaultOf(p.base, unit)
+  const isNamed = job.paths.includes(unit.root)
+  // A plain folder elsewhere is kept whole only where a command runs in it or names the folder itself.
+  const isWhole = unit.kind !== 'ordner' || unit.root === p.root || job.isStood || isNamed
+  const why = slow.has(v.dir) ? SLOW : o.spent > BUDGET ? CROWDED : isWhole ? '' : OUTSIDE
+  let label = ''
+  const open = opens.get(v.dir)
+  if (open) {
+    const isStale = o.renewAs !== undefined && open.call !== o.call
+    if (!isStale && !(open.isPart && isWhole && why === '')) return open
+    // Where closing fails the state stays as one that never ended, and can still be brought back.
+    const changed = await close($, open, p).catch(() => 1)
+    label = changed && isStale ? `Vor: ${o.renewAs}` : open.before.prompt
+  } else if (unit.kind === 'ordner') {
+    // A folder within one that is open already needs no copy of its own.
+    const around = [...opens.values()].find(at => at.v.root !== unit.root && inside(at.v.root, unit.root) && (at.before.mode === 'einzeln' ? !job.isStood && !isNamed : !under(at.blind)(relative(at.v.root, unit.root))))
+    if (around) return openFor($, { ...job, unit: { root: around.v.root, kind: around.v.kind } }, p, o)
+  }
+  if (o.spent > BUDGET * 2 || (why === CROWDED && job.paths.every(path => path === unit.root))) return undefined
+  const make = async () => {
+    const { id, at } = await newId($)
+    const own = isMain ? prompt : `Sub-Agent: ${prompt || 'im Hintergrund'}`
+    return begin($, v, { id, session: o.session, base: p.base, prompt: label || (o.isAgent && !isMain ? own : prompt || 'Ohne Nachricht'), kind: 'zug', at, call: o.call ?? '', why })
+  }
+  // Another session may have taken the empty vault away in this very moment.
+  const made = await make().catch(async error => { if (await $.fs.exists(`${v.dir}/ort.json`)) throw error; return make() })
+  if (made.before.notes.some(n => n.startsWith(SLOW))) slow.add(v.dir)
+  opens.set(v.dir, made)
+  return made
+}
+
+/** Ends one state. Returns how many files changed since it was made. */
+async function close($: EngineInterface, open: Open, p: Places): Promise<number> {
+  const { v } = open
+  const session = await sessionOf($)
+  opens.delete(v.dir)
+  try {
+    const changed = await finish($, open, await $.clock.now(), p.base)
+    // An empty vault of the session's own project is the head start for the next turn; elsewhere it is waste.
+    if (!changed && (v.kind === 'ordner' || v.kind === 'einzeln') && !inside(p.root, v.root)) await dropEmpty($, v, session, await $.clock.now()).catch(() => undefined)
+    return changed
+  } finally {
+    await release($, v, session).catch(() => undefined)
+  }
+}
+
+// While a state is open the other sessions are told so once a minute, however long a command or an answer takes.
+let beating: { cancel: () => void } | undefined
+function keepBeating($: EngineInterface): void {
+  beating ??= $.clock.every(60_000, () => void (async () => {
+    if (!opens.size) { beating?.cancel(); beating = undefined; return }
+    const [session, now] = [await sessionOf($), await $.clock.now()]
+    for (const open of [...opens.values()]) if (opens.has(open.v.dir)) await beat($, open.v, session, open.id, now)
+  })().catch(() => undefined))
 }
 
 export async function closeAll($: EngineInterface): Promise<{ changed: number; failed: number }> {
   const p = await herePlaces($)
   let changed = 0
   let failed = 0
-  for (const [dir, open] of [...opens]) {
-    opens.delete(dir)
+  for (const open of [...opens.values()]) {
     try {
-      changed += await finish($, open, await $.clock.now(), p.base)
+      changed += await close($, open, p)
     } catch (error) {
       failed += 1
       $.ui.log(`Rettungsring: Der Stand liess sich nicht abschliessen. ${String(error).slice(0, 200)}`, { to: 'debug' })
@@ -144,7 +270,7 @@ export const isMainActive = (): boolean => isMain
 export async function readAhead($: EngineInterface): Promise<void> {
   const p = await herePlaces($)
   const unit = await unitOf($, await realEntry($, await $.session.cwd()), p)
-  if (unit.kind !== 'git' && unit.kind !== 'projekt') return
+  if ((unit.kind !== 'git' && unit.kind !== 'projekt') || foreignOf(unit.root, p)) return
   const v = await vaultOf(p.base, unit)
   if (opens.has(v.dir) || slow.has(v.dir)) return
   await warm($, v, await sessionOf($), p.base).catch(() => { slow.add(v.dir) })

@@ -18,7 +18,7 @@ export type Word = {
 export type Place = { path: string | undefined; needs: string[] }
 export type Cmd = { words: Word[]; at: Place; writes: Word[]; stdin?: string; /** A file read in with `<`. */ reads?: Word; from?: Cmd; isRemote: boolean; isNegated?: boolean }
 export type Read = { cmds: Cmd[]; isBroken: boolean }
-export type Known = { cwd: string | undefined; vars: Record<string, string | undefined> }
+export type Known = { cwd: string | undefined; vars: Record<string, string | undefined>; /** The root of the repository `cwd` lies in, where it was looked up. */ top?: string }
 
 type Var = { text: string; isFresh: boolean }
 type Env = { at: Place; vars: Map<string, Var>; made: Set<string>; isRemote: boolean; isStrict: boolean }
@@ -73,9 +73,14 @@ class Reader {
 
   /** Whether a name gets its value in one place of the text only, so that place can be believed. */
   isOnce(name: string): boolean {
-    const set = this.src.match(new RegExp(`(^|[^\\w$])${name}\\+?=`, 'g')) ?? []
-    return set.length === 1 && !new RegExp(`\\b(for|read|select|unset|mapfile|printf\\s+-v)\\b[^;\\n]*\\b${name}\\b`).test(this.src)
+    return this.settings(name) === 1 && !this.isSetOtherwise(name) && !this.loops(name)
   }
+  /** How often `name=` stands in the text. */
+  settings(name: string): number { return (this.src.match(new RegExp(`(^|[^\\w$])${name}\\+?=`, 'g')) ?? []).length }
+  /** How often a loop gives the name its values. */
+  loops(name: string): number { return (this.src.match(new RegExp(`\\b(for|select)\\s+${name}\\b`, 'g')) ?? []).length }
+  /** A command that writes into the variables it is given; merely using the name there, `$name`, is none of that. */
+  isSetOtherwise(name: string): boolean { return new RegExp(`\\b(read|unset|mapfile|readarray|getopts|printf\\s+-v)\\b[^;&|\\n]*(^|[^\\w\${])${name}\\b`).test(this.src) }
 
   valueOf(name: string, env: Env): Var | undefined {
     const own = env.vars.get(name)
@@ -111,9 +116,14 @@ class Reader {
         return undefined
       }
       this.i += 2
+      const [start, at] = [this.i, env.at]
       const before = this.out.length
       this.list(copy(env), ')')
       const made = this.out.slice(before)
+      const inner = this.src.slice(start, this.i - 1).trim()
+      const isPlain = !env.isRemote && at.path !== undefined && !at.needs.length
+      if (inner === 'pwd' && isPlain) return { text: at.path as string, isFresh: false }
+      if (/^git rev-parse --show-toplevel( 2> ?\/dev\/null)?$/.test(inner) && isPlain && at.path === this.known.cwd && this.known.top && !/GIT_(DIR|WORK_TREE)/.test(this.src)) return { text: this.known.top, isFresh: false }
       const isFresh = made.length === 1 && made[0]?.words[0]?.text === 'mktemp' && !made[0].words.some(w => w.isUnknown || /^-\w*u/.test(w.text))
       return isFresh ? { text: '', isFresh } : undefined
     }
@@ -176,7 +186,7 @@ class Reader {
     let hasBrace = false
     const take = (v: Var | undefined, isQuoted: boolean) => {
       if (!v) { isUnknown = true; return }
-      if (v.isFresh) { isFresh = true; return }
+      if (v.isFresh) { if (isFresh || pattern) isUnknown = true; isFresh = true; return }
       // An unquoted value with blanks or stars is taken apart again by the shell.
       if (!isQuoted && /[\s*?[]/.test(v.text)) isUnknown = true
       pattern += escapeAll(v.text)
@@ -255,7 +265,9 @@ class Reader {
       }
     }
     const raw = this.src.slice(start, this.i)
-    if (isFresh && !isUnknown && !hasMore) return [{ text: raw, isUnknown: false, isFresh: true }]
+    // Something in the new folder is as new as the folder.
+    const isBelow = pattern.startsWith('/') && !isGlob && !hasBrace && !pattern.split('/').includes('..')
+    if (isFresh && !isUnknown && (!hasMore || isBelow)) return [{ text: raw, isUnknown: false, isFresh: true }]
     if (isUnknown || isFresh) return [{ text: raw, isUnknown: true }]
     const all = hasBrace ? braces(pattern) : [pattern]
     if (!all) return [{ text: raw, isUnknown: true }]
@@ -304,7 +316,7 @@ class Reader {
   }
 
   /** Reads commands up to `until`, or to the end of the text. */
-  list(env: Env, until: '' | ')'): void {
+  list(env: Env, until: '' | ')' | 'done'): void {
     let cmd: Cmd | undefined
     let from: Cmd | undefined
     let join: ';' | '&&' | '||' = ';'
@@ -367,7 +379,7 @@ class Reader {
       } else if (c === ';') { this.i += 1; finish(';') } else if (two === '&&') { this.i += 2; finish('&&') } else if (two === '||') { this.i += 2; finish('||') } else if (c === '|') { this.i += two === '|&' ? 2 : 1; finish('|') } else if (two === '&>') this.redirect(env, begin())
       else if (c === '&') { this.i += 1; finish('&') } else if (c === ')') {
         this.i += 1
-        if (until) { finish(';'); return }
+        if (until === ')') { finish(';'); return }
       } else if (c === '(') {
         if (two === '((') { this.i = this.closing(this.i, '(', ')'); continue }
         if (cmd && this.src[this.i + 1] === ')') { this.i += 2; cmd = undefined; continue }
@@ -383,7 +395,9 @@ class Reader {
         if (/^\d+$/.test(raw) && /[<>]/.test(this.src[this.i] ?? '')) { this.redirect(env, begin()); continue }
         if (!cmd?.words.length) {
           if (START.has(raw)) { if (raw !== '!' && raw !== 'time' && raw !== 'elif' && raw !== 'then' && raw !== 'else' && raw !== 'do') nesting += 1; cmd = undefined; continue }
+          if (raw === 'done' && until === 'done' && nesting === 0) { finish(';'); return }
           if (END.has(raw)) { nesting = Math.max(0, nesting - 1); if (raw === 'esac') cases = Math.max(0, cases - 1); continue }
+          if (raw === 'for' && this.eachWord(env)) continue
           if (raw === 'for' || raw === 'select' || raw === 'function') {
             nesting += raw === 'function' ? 0 : 1
             while (this.i < this.src.length && !(raw === 'function' ? /[({\n]/ : /[;\n]/).test(this.src[this.i] as string)) { if (/[ \t]/.test(this.src[this.i] as string)) this.i += 1; else if (!this.step(env)) this.i += 1 }
@@ -413,6 +427,38 @@ class Reader {
     }
   }
 
+  /** How many rounds of loops were read already, so that loops in loops come to an end. */
+  rounds = 0
+  /** Reads `for x in a b; do …; done` once per word, where the words are plain. Otherwise takes nothing and says so. */
+  eachWord(env: Env): boolean {
+    const start = this.i
+    const made = this.out.length
+    const giveUp = () => { this.i = start; this.out.length = made; return false }
+    const head = /^[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]/.exec(this.src.slice(this.i, this.i + 200))
+    const name = head?.[1]
+    if (!head || !name || this.settings(name) || this.loops(name) !== 1 || this.isSetOtherwise(name)) return false
+    this.i += head[0].length
+    const words: Word[] = []
+    for (this.blanks(); !/[;\n]/.test(this.src[this.i] ?? ';'); this.blanks()) {
+      const at = this.i
+      words.push(...this.word(env))
+      if (this.i === at) return giveUp()
+    }
+    const go = /^[;\n]\s*do(?=\s)/.exec(this.src.slice(this.i))
+    if (!go || !words.length || words.length > 20 || words.some(w => w.isUnknown || w.isFresh || w.pattern !== undefined) || this.rounds + words.length > 200 || (this.here && this.here.lineEnd >= this.i)) return giveUp()
+    this.rounds += words.length
+    const body = this.i + go[0].length
+    const { here } = this
+    for (const w of words) {
+      this.i = body
+      this.here = here
+      env.vars.set(name, { text: w.text, isFresh: false })
+      this.list(env, 'done')
+    }
+    env.vars.delete(name)
+    return true
+  }
+
   step(env: Env): boolean {
     const at = this.i
     this.word(env)
@@ -438,22 +484,27 @@ class Reader {
     else if (op.includes('>') && !/^(\d+|-|\/dev\/(null|stdout|stderr|tty))$/.test(target.text)) cmd.writes.push(target)
   }
 
+  /** Takes `name=value` words for what they say, where nothing else in the text sets the name. */
+  assign(words: readonly Word[], env: Env): void {
+    for (const w of words) {
+      const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(w.text)
+      if (!m || !this.isOnce(m[1] as string)) continue
+      if (!w.isUnknown && !w.isFresh && w.pattern === undefined) env.vars.set(m[1] as string, { text: m[2] as string, isFresh: false })
+      else if (/^\w+="?\$\(mktemp\b[^()|;&]*\)"?$/.test(w.text) && !/ -\w*u/.test(w.text)) env.vars.set(m[1] as string, { text: '', isFresh: true })
+    }
+  }
+
   /** Notes what a finished command does to the ones after it, and unpacks one that runs others. */
   settleCommand(cmd: Cmd, env: Env, how: { isTop: boolean; isMaybe: boolean }, pending: string[]): void {
     let n = 0
     while (n < cmd.words.length && /^[A-Za-z_]\w*\+?=/.test(cmd.words[n]?.text ?? '')) n += 1
     if (n === cmd.words.length) {
-      for (const w of cmd.words) {
-        const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(w.text)
-        if (m && how.isTop && this.isOnce(m[1] as string)) {
-          if (!w.isUnknown && !w.isFresh && w.pattern === undefined) env.vars.set(m[1] as string, { text: m[2] as string, isFresh: false })
-          else if (/^\w+="?\$\(mktemp\b[^()|;&]*\)"?$/.test(w.text) && !/ -\w*u/.test(w.text)) env.vars.set(m[1] as string, { text: '', isFresh: true })
-        }
-      }
+      if (how.isTop) this.assign(cmd.words, env)
       return
     }
     cmd.words = cmd.words.slice(n)
     const name = cmd.words[0]?.text
+    if (how.isTop && ['export', 'declare', 'local', 'readonly', 'typeset'].includes(name ?? '') && cmd.words.every(w => !w.text.startsWith('-') || /^-[xrg]+$/.test(w.text))) this.assign(cmd.words.slice(1), env)
     if (name === 'set' && cmd.words.some(w => /^-\w*e/.test(w.text)) && how.isTop) env.isStrict = true
     if (name === 'mkdir') for (const w of cmd.words.slice(1)) if (!w.isUnknown && !w.text.startsWith('-') && env.at.path !== undefined) env.made.add(resolve(env.at.path, w.text))
     if (name === 'cd' || name === 'pushd' || name === 'popd') {

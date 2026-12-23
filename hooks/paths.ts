@@ -60,3 +60,26 @@ export function isWide(path: string, home: string): boolean {
   if (['Desktop', 'Documents', 'Downloads', 'Library', 'Movies', 'Music', 'Pictures', '.claude', '.config'].some(n => path === join(home, n))) return true
   return /^(\/private)?(\/tmp|\/var|\/var\/folders|\/var\/tmp|\/etc|\/usr|\/opt|\/Users|\/home|\/Volumes(\/[^/]+)?|\/Applications|\/Library|\/System)$/.test(path)
 }
+
+const TEMPS = ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders']
+const SYSTEM = ['/System', '/Library', '/Applications', '/usr', '/opt', '/etc', '/private/etc', '/bin', '/sbin']
+// The person's own files, although they lie in a folder of the system.
+const CLOUDS = ['Mobile Documents', 'CloudStorage']
+const OWN = ['projects', 'debug', 'krabben', 'plugins', 'shell-snapshots', 'todos', 'file-history']
+
+/**
+ * Places where a state is of little use: throwaway folders, and what belongs to the system or to Claude Code
+ * itself. `root` is the session's own folder, which is always worth it; '' asks without one.
+ */
+export function foreignOf(path: string, p: { home: string; root: string; config: string; temps: readonly string[] }): 'temp' | 'system' | undefined {
+  if ((!isWide(p.root || '/', p.home) || TEMPS.includes(p.root)) && inside(p.root, path)) return undefined
+  // On a Mac this is the same disk under a second name.
+  const at = path.replace(/^\/System\/Volumes\/Data(?=\/)/, '')
+  // An odd setting must never make everything a temp folder: a wide one, or one around the home, does not count.
+  const temps = [...TEMPS, ...p.temps.filter(t => t.startsWith('/') && !isWide(t, p.home))]
+  if (temps.some(t => inside(t, at))) return 'temp'
+  const library = join(p.home, 'Library')
+  if (CLOUDS.some(name => inside(join(library, name), at))) return undefined
+  const own = [join(p.home, '.claude'), p.config].filter(dir => dir.startsWith('/')).flatMap(dir => OWN.map(name => join(dir, name)))
+  return [...SYSTEM, library, ...own].some(t => inside(t, at)) ? 'system' : undefined
+}

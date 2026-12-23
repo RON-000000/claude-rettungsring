@@ -1,11 +1,11 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Loss } from '../types'
-import { findingsOf, short, sqlLosses } from './brake'
+import { dryRsync, findingsOf, short, sqlLosses } from './brake'
 import type { Finding, Joiner } from './brake'
-import { fold, inside, join, nameOf, relative, REMADE, resolve, THROWAWAY } from './paths'
+import { fold, inside, isPrivate, join, nameOf, relative, REMADE, resolve, THROWAWAY } from './paths'
 import { readShell } from './shell'
-import type { Place, Word } from './shell'
+import type { Known, Place, Word } from './shell'
 import { placesOf, realEntry, realPath, unitOf } from './units'
 import type { Places } from './units'
 
@@ -42,6 +42,13 @@ const globRe = (part: string): RegExp => {
 }
 const isGlob = (part: string) => /(^|[^\\])(\\\\)*[*?[]/.test(part)
 
+/** The folder a pattern starts from: what it names before its first star. */
+export function fixedOf(pattern: string): string {
+  const parts = pattern.split('/')
+  const top = parts.slice(0, parts.findIndex(isGlob))
+  return top.length ? `${top.join('/').replace(/\\(.)/gs, '$1')}/` : '.'
+}
+
 /** What a pattern of `*` and `?` matches on the disk; undefined for one it cannot work out. */
 export async function expand($: EngineInterface, cwd: string, pattern: string): Promise<string[] | undefined> {
   if (/(^|[^\\])\[|\*\*/.test(pattern)) return undefined
@@ -57,10 +64,32 @@ export async function expand($: EngineInterface, cwd: string, pattern: string): 
   return found
 }
 
+/** Whether a repository holds work that lies nowhere else: files not committed, or commits on no server. */
+async function hasOwnWork($: EngineInterface, real: string): Promise<boolean> {
+  const own = (await $.fs.list(real).catch(() => [])).find(e => e.name === '.git')
+  if (!own) return false
+  const status = await git($, real, ['status', '--porcelain', '-z'])
+  if (status === undefined || losableOf(status).length) return true
+  // The commits of a worktree stay in its repository, and where there is no server none can be missing there.
+  if (own.kind !== 'dir' || !(await git($, real, ['remote']))?.trim()) return false
+  return Number((await git($, real, ['rev-list', '--count', '--branches', 'HEAD', '--not', '--remotes']))?.trim() ?? 0) > 0
+}
+
+/** The same for clones further down. One without a server was most likely made for a try, and goes without a question. */
+async function hasInnerWork($: EngineInterface, real: string): Promise<boolean> {
+  if ((await $.fs.stat(real).catch(() => undefined))?.kind !== 'dir') return false
+  const out = await run($, ['find', real, '-mindepth', '2', '-maxdepth', '4', '-name', 'node_modules', '-prune', '-o', '-name', '.git', '-prune', '-print0'])
+  for (const at of (out?.stdout ?? '').split('\0').filter(Boolean).slice(0, 20)) {
+    const repo = at.slice(0, -'/.git'.length)
+    if ((await git($, repo, ['remote']))?.trim() && (await hasOwnWork($, repo))) return true
+  }
+  return false
+}
+
 /** Whether what lies at a real path can go without a word: made again by a tool, or thrown away on purpose. */
 async function isHarmless($: EngineInterface, real: string, p: Places): Promise<boolean> {
   const temps = ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders', p.tmp].filter(Boolean)
-  if (temps.some(t => t !== real && inside(t, real)) && !inside(real, p.tmp || '/tmp')) return true
+  if (temps.some(t => t !== real && inside(t, real)) && !inside(real, p.tmp || '/tmp')) return !(await hasOwnWork($, real)) && !(await hasInnerWork($, real))
   const parent = await unitOf($, real.slice(0, real.lastIndexOf('/')) || '/', p)
   if (parent.kind === 'einzeln') return false
   const rel = relative(parent.root, real)
@@ -121,8 +150,11 @@ async function deleting($: EngineInterface, paths: string[], unknown: string[], 
   return { title: `Löscht ${what}${kb !== undefined && files !== 0 ? `, ${sizeText(kb)}` : ''}`, lines: [...lines, ...only, ...someOf(unknown, 3)] }
 }
 
+/** As `dirtyOf`, with the files git does not know yet, which go when the folder goes. */
+export const losableOf = (status: string): string[] => dirtyOf(status, true)
+
 /** Lines of `git status --porcelain -z` whose content would be gone. */
-export function dirtyOf(status: string): string[] {
+export function dirtyOf(status: string, isWithNew = false): string[] {
   const out: string[] = []
   const parts = status.split('\0')
   for (let i = 0; i < parts.length; i += 1) {
@@ -131,7 +163,7 @@ export function dirtyOf(status: string): string[] {
     const [x, y, path] = [line[0], line[1], line.slice(3)]
     if (x === 'R' || x === 'C') i += 1
     // A file deleted by hand only comes back.
-    if (x === '?' || x === '!' || (y === 'D' && x === ' ') || (x === 'D' && y === ' ')) continue
+    if ((x === '?' && !isWithNew) || x === '!' || (y === 'D' && x === ' ') || (x === 'D' && y === ' ')) continue
     out.push(path)
   }
   return out
@@ -146,12 +178,13 @@ async function lossOf($: EngineInterface, f: Finding, p: Places): Promise<Loss |
     return { title: `Überschreibt den Verlauf auf dem Server${where}`, lines: [f.how === 'lease' ? 'Nur wenn dort nichts Neues liegt, das hier unbekannt ist' : 'Commits, die nur dort liegen, gehen verloren, auch die von anderen'] }
   }
   if (f.kind === 'db') return { title: f.isLinked ? 'Löscht Daten in der verknüpften Datenbank' : 'Löscht Daten in einer Datenbank', lines: [f.what, ...(f.isRemote ? ['auf einem anderen Rechner oder in einem Container'] : [])] }
+  if (f.kind === 'rsync' && f.isAway) return { title: 'Löscht auf einem anderen Rechner', lines: ['rsync --delete entfernt dort, was es hier nicht gibt'] }
   if (f.isRemote) return { title: 'Löscht etwas auf einem anderen Rechner oder in einem Container', lines: [f.kind === 'rm' ? someOf(f.targets.map(t => short(t.text))).join(', ') : 'Was genau, lässt sich von hier aus nicht sehen'] }
   if (f.kind === 'piped') return { title: 'Löscht, was der Befehl davor findet', lines: [unknownLine(f.label)] }
 
   const cwd = await placeOf($, f.at)
   if (f.kind === 'sqlfile') {
-    if (f.file.isUnknown || (cwd === undefined && !f.file.text.startsWith('/'))) return { title: 'Führt eine SQL-Datei aus, die sich nicht prüfen lässt', lines: [unknownLine(f.file)] }
+    if (f.file.isUnknown || f.file.isFresh || (cwd === undefined && !f.file.text.startsWith('/'))) return { title: 'Führt eine SQL-Datei aus, die sich nicht prüfen lässt', lines: [unknownLine(f.file)] }
     if (f.file.text === '-') return undefined
     const path = resolve(cwd ?? '/', f.file.text)
     const stat = await $.fs.stat(path).catch(() => undefined)
@@ -178,10 +211,21 @@ async function lossOf($: EngineInterface, f: Finding, p: Places): Promise<Loss |
     if (!f.args) return { title: 'Löscht, was find findet', lines: [unknownLine(f.label)] }
     const out = await run($, ['find', ...f.args], cwd)
     if (!out || out.isStdoutTruncated) return { title: 'Löscht sehr viele Dateien', lines: [f.label] }
+    // Without -0 xargs takes a name with a blank for two.
+    if (f.isSplit && /[\s'"\\]/.test(out.stdout)) return { title: 'Löscht, was der Befehl davor findet', lines: [unknownLine(f.label)] }
     const all = out.stdout.split('\0').filter(Boolean).map(path => (path.startsWith('/') ? path : join(cwd, path)))
     const kept = all.filter(path => !/\/(\.DS_Store|[^/]+\.pyc|__pycache__)$/.test(path))
     if (!kept.length) return f.hasWriter ? { title: 'Löscht, was find dann findet', lines: ['Im Moment nichts, aber der Befehl davor kann das ändern', f.label] } : undefined
     return deleting($, kept.map(path => path.replace(/\/\.$/, '')), [], p, cwd, false)
+  }
+
+  if (f.kind === 'rsync') {
+    const args = dryRsync(f.args)
+    const out = args && f.to ? await run($, ['rsync', ...args], cwd) : undefined
+    if (!out || out.exitCode !== 0 || out.isStdoutTruncated || !f.to) return { title: 'rsync --delete löscht, was es in der Quelle nicht gibt', lines: ['Was genau, liess sich nicht prüfen'] }
+    const gone = out.stdout.split('\n').map(line => /^\*?deleting\s+(.+)$/.exec(line)?.[1] ?? '').filter(Boolean)
+    const to = resolve(cwd, f.to.text)
+    return gone.length ? deleting($, gone.map(path => join(to, path.replace(/\/$/, ''))), [], p, cwd, false) : undefined
   }
 
   // From here on it is about a repository; without one git itself refuses.
@@ -213,6 +257,20 @@ async function lossOf($: EngineInterface, f: Finding, p: Places): Promise<Loss |
     if (isUnsure) lines.push('Nicht alles liess sich vorher bestimmen')
     return lines.length ? { title: dirty.length ? `Verwirft Änderungen in ${filesText(dirty.length)}, die nicht committet sind` : 'Setzt den Branch zurück', lines } : maybe('git reset --hard verwirft, was nicht committet ist')
   }
+  if (f.kind === 'worktree') {
+    if (f.path.isUnknown || f.path.isFresh) return { title: 'Löscht einen Worktree mit allem, was darin nicht committet ist', lines: [unknownLine(f.path)] }
+    // Git takes the end of a path for the whole as well.
+    const all = ((await git($, cwd, ['worktree', 'list', '--porcelain'])) ?? '').split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9))
+    const named = await realPath($, resolve(cwd, f.path.text))
+    const at = all.find(dir => dir === named) ?? all.find(dir => dir.endsWith(`/${f.path.text.replace(/\/+$/, '')}`))
+    if (at === undefined) return maybe('Löscht einen Worktree mit allem, was darin nicht committet ist')
+    const [status, ignored] = await Promise.all([git($, at, ['status', '--porcelain', '-z', '--untracked-files=all']), git($, at, ['status', '--porcelain', '-z', '--ignored'])])
+    if (status === undefined) return { title: 'Löscht einen Worktree mit allem, was darin nicht committet ist', lines: ['Was genau, liess sich nicht prüfen'] }
+    // Files with keys are never copied, so these could not be brought back.
+    const keys = (ignored ?? '').split('\0').filter(line => line.startsWith('!! ')).map(line => line.slice(3)).filter(isPrivate)
+    const lost = [...keys, ...losableOf(status).filter(path => !keys.includes(path))]
+    return lost.length ? { title: `Löscht einen Worktree mit ${lost.length === 1 ? '1 Datei, die' : `${filesText(lost.length)}, die`} nicht committet ${lost.length === 1 ? 'ist' : 'sind'}`, lines: someOf(lost) } : maybe('Löscht einen Worktree mit allem, was darin nicht committet ist')
+  }
   if (f.kind === 'discard') {
     let paths: string[] = []
     if (f.paths !== 'all') {
@@ -243,10 +301,16 @@ async function lossOf($: EngineInterface, f: Finding, p: Places): Promise<Loss |
   return { title: f.how === 'clear' ? `Löscht ${stashes.length === 1 ? 'die beiseitegelegte Änderung' : `alle ${stashes.length} beiseitegelegten Änderungen`}` : 'Löscht eine beiseitegelegte Änderung', lines: f.how === 'clear' ? someOf(stashes.map(s => short(s))) : [] }
 }
 
+/** What is known before a line is read: its folder, a few variables, and the root of the repository where the line asks for it. */
+export async function knownOf($: EngineInterface, command: string): Promise<Known> {
+  const [HOME, TMPDIR, USER, cwd] = await Promise.all([$.env.get('HOME').catch(() => undefined), $.env.get('TMPDIR').catch(() => undefined), $.env.get('USER').catch(() => undefined), $.session.cwd()])
+  const top = command.includes('--show-toplevel') ? (await git($, cwd, ['rev-parse', '--show-toplevel']))?.trim() : undefined
+  return { cwd, vars: { HOME, TMPDIR, USER }, ...(top ? { top } : {}) }
+}
+
 /** Everything a shell line would destroy; empty where nothing is at stake. */
 export async function lossesOf($: EngineInterface, command: string): Promise<Loss[]> {
-  const [home, tmp, user, cwd] = await Promise.all([$.env.get('HOME').catch(() => undefined), $.env.get('TMPDIR').catch(() => undefined), $.env.get('USER').catch(() => undefined), $.session.cwd()])
-  const read = readShell(command, { cwd, vars: { HOME: home, TMPDIR: tmp, USER: user } })
+  const read = readShell(command, await knownOf($, command))
   const found = findingsOf(read, command, joinPlace)
   if (!found.length) return []
   const p = await placesOf($)

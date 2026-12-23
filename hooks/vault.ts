@@ -1,15 +1,16 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Change, Plan } from '../types'
-import { dirOf, fold, inside, isHeavy, isPrivate, isPruned, join, MARKERS, nameOf, PRUNED, relative, under } from './paths'
-import type { Unit } from './units'
+import { dirOf, fold, foreignOf, inside, isHeavy, isPrivate, isPruned, join, MARKERS, nameOf, PRUNED, relative, resolve, under } from './paths'
+import type { Places, Unit } from './units'
 
 /**
  * The states of one unit, in a git directory of our own beside Claude's settings. The person's repository is
  * never written to: every git call here names our directory, our index and no configuration but its own.
  */
 export type Vault = { dir: string; root: string; kind: Unit['kind'] }
-export const LIMITS = { files: 8000, raw: 60_000, one: 5 * 1024 * 1024, extra: 25 * 1024 * 1024, all: 200 * 1024 * 1024, vaultKb: 1024 * 1024, stands: 50 }
+export const LIMITS = { files: 8000, raw: 60_000, one: 5 * 1024 * 1024, extra: 25 * 1024 * 1024, all: 200 * 1024 * 1024, vaultKb: 1024 * 1024, totalKb: 2 * 1024 * 1024, stands: 50 }
+const HOUR = 3_600_000
 /** How the files were listed: all of them, without those git ignores, or only the ones at hand. */
 export type Mode = 'ganz' | 'git' | 'einzeln'
 const RULES = 1
@@ -17,7 +18,7 @@ const RULES = 1
 export type Before = { v: number; at: number; prompt: string; kind: 'zug' | 'rettung'; session: string; mode: Mode; hasHoles: boolean; absent: string[]; tight: string[]; notes: string[] }
 export type After = { at: number; files: number; tooBig: string[]; notes: string[] }
 export type Kept = { id: string; before: Before; after?: After }
-type Listing = { files: string[]; blind: string[]; big: string[]; tight: string[]; shut: string[]; hasHoles: boolean; secrets: number; nested: number; heavy: number; over: string }
+type Listing = { files: string[]; blind: string[]; big: string[]; tight: string[]; shut: string[]; /** Projects of their own below; the outermost of each. */ projects: string[]; hasHoles: boolean; secrets: number; nested: number; heavy: number; over: string }
 
 const UNSET = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_SYSTEM', 'GIT_CEILING_DIRECTORIES', 'GIT_PREFIX', 'GIT_ATTR_SOURCE', 'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS', 'GIT_EXTERNAL_DIFF', 'GIT_DIFF_OPTS', 'GIT_TRACE', 'GIT_DEFAULT_HASH'].flatMap(name => ['-u', name])
 const ENV = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_AUTHOR_NAME: 'Rettungsring', GIT_AUTHOR_EMAIL: 'rettungsring@localhost', GIT_COMMITTER_NAME: 'Rettungsring', GIT_COMMITTER_EMAIL: 'rettungsring@localhost' }
@@ -30,7 +31,8 @@ type Opts = { index?: string; stdin?: string; timeoutMs?: number; cwd?: string; 
 
 async function tryGit($: EngineInterface, v: Vault, args: string[], o: Opts = {}) {
   const lead = o.isTight ? ['sh', '-c', 'umask 077; exec "$@"', 'sh'] : []
-  return $.process.run([...lead, 'env', ...UNSET, 'git', ...OWN, '--git-dir', v.dir, '--work-tree', v.root, ...args], { cwd: o.cwd ?? v.root, timeoutMs: o.timeoutMs ?? 20_000, env: { ...ENV, GIT_INDEX_FILE: o.index ?? `${v.dir}/index-none` }, ...(o.stdin !== undefined ? { stdin: o.stdin } : {}) })
+  // What only concerns the store is not to fail where the folder above the project is gone as well.
+  return $.process.run([...lead, 'env', ...UNSET, 'git', ...OWN, '--git-dir', v.dir, '--work-tree', o.cwd ?? v.root, ...args], { cwd: o.cwd ?? v.root, timeoutMs: o.timeoutMs ?? 20_000, env: { ...ENV, GIT_INDEX_FILE: o.index ?? `${v.dir}/index-none` }, ...(o.stdin !== undefined ? { stdin: o.stdin } : {}) })
 }
 async function git($: EngineInterface, v: Vault, args: string[], o: Opts = {}): Promise<string> {
   const out = await tryGit($, v, args, o)
@@ -48,12 +50,20 @@ export async function hashOf(text: string): Promise<string> {
 export async function vaultOf(base: string, unit: Unit): Promise<Vault> {
   return { dir: `${base}/${await hashOf(unit.root)}`, root: unit.root, kind: unit.kind }
 }
+/** Which folders get a vault: 2 leaves out throwaway folders and those of the system. */
+const PLACES = 2
 /** Only ever a folder of ours: the one kind of path this mod removes whole. */
 const isOurs = (dir: string) => /\/krabben\/rettungsring\/[0-9a-f]{16}$/.test(dir)
 
 /** Makes the git directory, readable to nobody else. Doing it twice, or in two sessions at once, does no harm. */
 export async function openVault($: EngineInterface, v: Vault): Promise<void> {
-  if (await $.fs.exists(`${v.dir}/ort.json`)) return
+  const note = `${JSON.stringify({ root: v.root, kind: v.kind, v: PLACES })}\n`
+  const known = await $.fs.read(`${v.dir}/ort.json`).catch(() => undefined)
+  if (known !== undefined) {
+    // One from before is in use again, so the clean-up of the old ones is not to take it.
+    if (!String(known).includes(`"v":${PLACES}`)) await $.fs.write(`${v.dir}/ort.json`, note)
+    return
+  }
   const script = 'umask 077; mkdir -p "$1/info" && shift && exec "$@"'
   const make = ['env', ...UNSET, 'git', 'init', '-q', '--bare', '--template=', v.dir]
   // Two sessions may make it in the same moment; the one that finds it locked asks again.
@@ -61,20 +71,21 @@ export async function openVault($: EngineInterface, v: Vault): Promise<void> {
   for (let tries = 0; out.exitCode !== 0 && tries < 4; tries += 1) out = await $.process.run(['sh', '-c', `sleep 0.2; ${script}`, 'sh', v.dir, ...make], { env: ENV, timeoutMs: 10_000 })
   if (out.exitCode !== 0) throw new GitError(`git init: ${out.stderr.trim().slice(0, 300)}`)
   await $.fs.write(`${v.dir}/info/attributes`, ATTRIBUTES)
-  await $.fs.write(`${v.dir}/ort.json`, `${JSON.stringify({ root: v.root, kind: v.kind })}\n`)
+  await $.fs.write(`${v.dir}/ort.json`, note)
 }
 
-export async function allVaults($: EngineInterface, base: string): Promise<Vault[]> {
+/** `isOld`: made when folders of the system and throwaway ones were still kept whole. */
+export async function allVaults($: EngineInterface, base: string): Promise<(Vault & { isOld: boolean })[]> {
   const dirs = (await $.fs.list(base).catch(() => [])).filter(e => e.kind === 'dir' && isOurs(join(base, e.name)))
   const all = await Promise.all(dirs.map(async e => {
     try {
-      const { root, kind } = JSON.parse(await $.fs.read(join(base, `${e.name}/ort.json`))) as Vault
-      return typeof root === 'string' && root.startsWith('/') ? { dir: join(base, e.name), root, kind } : undefined
+      const { root, kind, v } = JSON.parse(await $.fs.read(join(base, `${e.name}/ort.json`))) as Vault & { v?: number }
+      return typeof root === 'string' && root.startsWith('/') ? { dir: join(base, e.name), root, kind, isOld: v !== PLACES } : undefined
     } catch {
       return undefined
     }
   }))
-  return all.filter((v): v is Vault => v !== undefined)
+  return all.filter(v => v !== undefined)
 }
 
 const find = (paths: string[], skip: string[], isTight = false): string[] => [
@@ -89,7 +100,7 @@ const find = (paths: string[], skip: string[], isTight = false): string[] => [
 /** Takes what find printed apart: files to keep, and the blind spots nothing may be concluded about. */
 export function sortOut(out: string, opts: { isPlain: boolean; skipped: string[] }): Listing {
   const raw = out.split('\0').filter(Boolean).map(p => p.replace(/^\.\//, '')).filter(p => p !== '.')
-  const l: Listing = { files: [], blind: [...opts.skipped], big: [], tight: [], shut: [], hasHoles: false, secrets: 0, nested: opts.skipped.length, heavy: 0, over: '' }
+  const l: Listing = { files: [], blind: [...opts.skipped], big: [], tight: [], shut: [], projects: [], hasHoles: false, secrets: 0, nested: opts.skipped.length, heavy: 0, over: '' }
   const big = new Set<string>()
   const nested: string[] = []
   const names: string[] = []
@@ -103,6 +114,7 @@ export function sortOut(out: string, opts: { isPlain: boolean; skipped: string[]
   const isNested = under(nested)
   l.nested += new Set(nested).size
   l.blind.push(...nested)
+  l.projects = [...new Set([...opts.skipped, ...nested])].filter((p, _, all) => !all.some(q => q !== p && inside(q, p)))
   for (const path of names) {
     if (isNested(path)) continue
     // A name that is no UTF-8 came through damaged and could not be found again.
@@ -128,7 +140,7 @@ async function listing($: EngineInterface, v: Vault, tops: string[], base: strin
       if (inner.some(x => x.name === '.git' || MARKERS.has(x.name.toLowerCase()))) skipped.push(e.name)
     }))
   }
-  const empty = (over: string): Listing => ({ files: [], blind: [], big: [], tight: [], shut: [], hasHoles: true, secrets: 0, nested: 0, heavy: 0, over })
+  const empty = (over: string): Listing => ({ files: [], blind: [], big: [], tight: [], shut: [], projects: [], hasHoles: true, secrets: 0, nested: 0, heavy: 0, over })
   const [out, tight] = await Promise.all([
     $.process.run(find(tops, skipped), { cwd: v.root, timeoutMs: 6000, env: { LC_ALL: 'C' } }).catch(() => undefined),
     $.process.run(find(tops, skipped, true), { cwd: v.root, timeoutMs: 6000, env: { LC_ALL: 'C' } }).catch(() => undefined),
@@ -136,6 +148,7 @@ async function listing($: EngineInterface, v: Vault, tops: string[], base: strin
   if (!out) return empty('Der Ordner ist zu gross zum Durchsehen')
   if (out.isStdoutTruncated) return empty('Der Ordner hat zu viele Dateien')
   const l = sortOut(out.stdout, { isPlain, skipped })
+  l.projects = l.projects.filter(p => !inside(base, join(v.root, p)) && !inside(join(v.root, p), base))
   l.tight = lines0(tight?.stdout ?? '').map(p => p.replace(/^\.\//, '')).slice(0, 20_000)
   if (l.files.length > LIMITS.raw) return empty('Der Ordner hat zu viele Dateien')
   for (const line of out.stderr.split('\n').filter(Boolean)) {
@@ -242,7 +255,9 @@ async function treeOf($: EngineInterface, v: Vault, index: string, paths: readon
 
 /** A state whose turn is still running. */
 export const SLOW = 'Das Sichern dauerte zu lange'
-export type Open = { v: Vault; id: string; index: string; before: Before; paths: Set<string>; blind: string[]; tree: string }
+export const OUTSIDE = 'Dieser Ordner liegt ausserhalb des Projekts'
+export const CROWDED = 'Der Befehl nennt sehr viele Ordner'
+export type Open = { v: Vault; id: string; index: string; before: Before; paths: Set<string>; blind: string[]; projects: string[]; tree: string; /** Kept in part only by choice: more is possible once it is worth it. */ isPart: boolean; /** The tool call it was made for. */ call: string }
 export const indexOf = (v: Vault, session: string) => `${v.dir}/index-${session}`
 
 function notesOf(l: Listing, mode: Mode, why: string): string[] {
@@ -254,14 +269,14 @@ function notesOf(l: Listing, mode: Mode, why: string): string[] {
     ...(l.big.length ? [`Über 5 MB, nicht gesichert: ${l.big.slice(0, 3).join(', ')}${l.big.length > 3 ? ` und ${l.big.length - 3} weitere` : ''}`] : []),
     ...(l.shut.length ? [`Nicht lesbar: ${l.shut.slice(0, 3).join(', ')}${l.shut.length > 3 ? ' und mehr' : ''}`] : []),
     ...(l.heavy ? [`${n(l.heavy, '1 Film, Ton oder Archiv ist', 'Filme, Töne oder Archive sind')} nicht gesichert`] : []),
-    ...(l.nested ? [`${n(l.nested, '1 eigenes Projekt', 'eigene Projekte')} darin ${l.nested === 1 ? 'wird' : 'werden'} für sich gesichert, sobald Claude dort etwas ändert`] : []),
+    ...(l.nested ? [`${n(l.nested, '1 eigenes Projekt', 'eigene Projekte')} darin ${l.nested === 1 ? 'wird' : 'werden'} für sich gesichert, sobald Claude dort etwas ändert oder es löscht`] : []),
     ...(l.hasHoles && mode !== 'einzeln' ? ['Ein Teil des Ordners liess sich nicht lesen'] : []),
   ]
 }
 
 /** The paths of the unit to keep, and how they were found. */
 async function cover($: EngineInterface, v: Vault, base: string, why: string): Promise<{ l: Listing; mode: Mode; notes: string[] }> {
-  const none: Listing = { files: [], blind: [], big: [], tight: [], shut: [], hasHoles: true, secrets: 0, nested: 0, heavy: 0, over: '' }
+  const none: Listing = { files: [], blind: [], big: [], tight: [], shut: [], projects: [], hasHoles: true, secrets: 0, nested: 0, heavy: 0, over: '' }
   if (v.kind === 'einzeln') return { l: none, mode: 'einzeln', notes: notesOf(none, 'einzeln', 'Dieser Ordner ist zu allgemein') }
   if (why) return { l: none, mode: 'einzeln', notes: notesOf(none, 'einzeln', why) }
   if ((await sizeKb($, v)) > LIMITS.vaultKb * 1.5) return { l: none, mode: 'einzeln', notes: notesOf(none, 'einzeln', 'Der Speicher für dieses Projekt ist voll') }
@@ -269,7 +284,7 @@ async function cover($: EngineInterface, v: Vault, base: string, why: string): P
   if (!l.over) return { l, mode: 'ganz', notes: notesOf(l, 'ganz', '') }
   const less = await withoutIgnored($, v, l)
   if (less) return { l: less, mode: 'git', notes: notesOf(less, 'git', l.over) }
-  return { l: none, mode: 'einzeln', notes: notesOf(none, 'einzeln', l.over) }
+  return { l: { ...none, projects: l.projects }, mode: 'einzeln', notes: notesOf(none, 'einzeln', l.over) }
 }
 
 /** Reads a project into our index ahead of time, so that the first change does not have to wait for it. */
@@ -279,8 +294,9 @@ export async function warm($: EngineInterface, v: Vault, session: string, base: 
   if (mode !== 'einzeln') await stage($, v, indexOf(v, session), l.files, 25_000)
 }
 
-export async function begin($: EngineInterface, v: Vault, o: { id: string; session: string; base: string; prompt: string; kind: Before['kind']; at: number; /** Why the unit is not to be kept whole this time, or ''. */ why: string }): Promise<Open> {
+export async function begin($: EngineInterface, v: Vault, o: { id: string; session: string; base: string; prompt: string; kind: Before['kind']; at: number; call: string; /** Why the unit is not to be kept whole this time, or ''. */ why: string }): Promise<Open> {
   await openVault($, v)
+  await beat($, v, o.session, o.id, o.at)
   const index = indexOf(v, o.session)
   let { l, mode, notes } = await cover($, v, o.base, o.why)
   let made: Awaited<ReturnType<typeof treeOf>>
@@ -294,12 +310,12 @@ export async function begin($: EngineInterface, v: Vault, o: { id: string; sessi
   }
   if (made.failed.length) notes = [...notes, `Nicht lesbar: ${made.failed.slice(0, 3).join(', ')}${made.failed.length > 3 ? ' und mehr' : ''}`]
   const before: Before = { v: RULES, at: o.at, prompt: o.prompt, kind: o.kind, session: o.session, mode, hasHoles: l.hasHoles, absent: [], tight: l.tight.filter(p => made.entries.has(p)), notes }
-  const open: Open = { v, id: o.id, index, before, paths: new Set(made.entries.keys()), blind: [...l.blind, ...made.failed], tree: made.tree }
+  const open: Open = { v, id: o.id, index, before, paths: new Set(made.entries.keys()), blind: [...l.blind, ...made.failed], projects: [...l.projects], tree: made.tree, isPart: o.why === OUTSIDE || o.why === CROWDED, call: o.call }
   await save($, open)
   return open
 }
 
-async function save($: EngineInterface, o: Open): Promise<void> {
+async function save($: EngineInterface, o: Pick<Open, 'v' | 'id' | 'before' | 'blind' | 'tree'>): Promise<void> {
   const blob = (await git($, o.v, ['hash-object', '-w', '--stdin'], { stdin: JSON.stringify(o.blind), cwd: o.v.dir })).trim()
   await setRef($, o.v, refOf(o.id, 'blind'), blob)
   await setRef($, o.v, refOf(o.id, 'vor'), await commit($, o.v, o.tree, o.before))
@@ -307,9 +323,10 @@ async function save($: EngineInterface, o: Open): Promise<void> {
 
 /**
  * Adds paths a tool is about to touch, given from the unit's root on. `isExact` is an edit tool, which names a
- * file; a shell line may name a folder too. Returns what could not be kept, for the note.
+ * file; a shell line may name a folder too. Returns the folders that are over the limits.
  */
-export async function ensure($: EngineInterface, o: Open, paths: string[], isExact: boolean, base: string): Promise<void> {
+export async function ensure($: EngineInterface, o: Open, paths: string[], isExact: boolean, base: string): Promise<string[]> {
+  const over: string[] = []
   const add: string[] = []
   const absent: string[] = []
   const notes: string[] = []
@@ -328,10 +345,11 @@ export async function ensure($: EngineInterface, o: Open, paths: string[], isExa
     if (stat.kind === 'dir' && !stat.isLink) {
       if (isExact || (o.before.mode !== 'einzeln' && !isBlind(rel))) continue
       const l = await listing($, o.v, [rel], base)
-      if (l.over) { notes.push(`${rel}: ${l.over}, nicht gesichert`); o.blind.push(rel) } else {
+      if (l.over) { notes.push(`${rel}: ${l.over}, nicht gesichert`); o.blind.push(rel); over.push(rel); o.projects.push(...l.projects) } else {
         add.push(...l.files)
         tight.push(...l.tight)
         o.blind.push(...l.blind)
+        o.projects.push(...l.projects)
         notes.push(...notesOf(l, 'ganz', '').map(note => `${rel}: ${note}`))
         if (l.hasHoles) o.blind.push(rel)
       }
@@ -343,7 +361,7 @@ export async function ensure($: EngineInterface, o: Open, paths: string[], isExa
     }
   }
   const fresh = add.filter(p => !o.paths.has(p) && !wasAbsent(p))
-  if (!fresh.length && !absent.length && !notes.length) return
+  if (!fresh.length && !absent.length && !notes.length) return over
   if (fresh.length) {
     const own = `${o.index}.mehr`
     await $.process.run(['rm', '-f', '--', own])
@@ -360,6 +378,38 @@ export async function ensure($: EngineInterface, o: Open, paths: string[], isExa
   }
   o.before = { ...o.before, absent: [...o.before.absent, ...absent].slice(0, 5000), notes: [...new Set([...o.before.notes, ...notes])].slice(0, 30) }
   await save($, o)
+  return over
+}
+
+/** Writes down with a state what else there is to know about it. */
+export async function annotate($: EngineInterface, o: Open, note: string): Promise<void> {
+  if (o.before.notes.includes(note)) return
+  o.before = { ...o.before, notes: [...o.before.notes, note] }
+  await save($, o)
+}
+
+/** Says in the vault that a session is at work here; the other sessions read it. */
+const STALE = 180_000
+const beatOf = (v: Vault, session: string) => `${v.dir}/offen-${session}.json`
+export async function beat($: EngineInterface, v: Vault, session: string, id: string, at: number): Promise<void> { await $.fs.write(beatOf(v, session), `${JSON.stringify({ id, at })}\n`) }
+export async function release($: EngineInterface, v: Vault, session: string): Promise<void> { await $.process.run(['rm', '-f', '--', beatOf(v, session)]) }
+/** The states that sessions are working on right now; without the one named. */
+export async function busyIn($: EngineInterface, v: Vault, now: number, except = ''): Promise<string[]> {
+  const files = (await $.fs.list(v.dir).catch(() => [])).filter(e => /^offen-\w+\.json$/.test(e.name) && e.name !== `offen-${except}.json`)
+  const all = await Promise.all(files.map(async e => {
+    try {
+      const { id, at } = JSON.parse(await $.fs.read(join(v.dir, e.name))) as { id: string; at: number }
+      return Math.abs(now - at) < STALE ? id : ''
+    } catch {
+      return ''
+    }
+  }))
+  return all.filter(Boolean)
+}
+/** Whether no session has been at work in a vault lately; its objects may not be under any state yet. */
+async function isIdle($: EngineInterface, v: Vault, now: number): Promise<boolean> {
+  const files = await $.fs.list(v.dir)
+  return !files.some(e => e.name.startsWith('index-') && now - e.mtimeMs < HOUR) && !(await busyIn($, v, now)).length
 }
 
 /** The files that belong to a state as they are on the disk now, by the same rules the state was made with. */
@@ -466,12 +516,12 @@ type Work = { plan: Plan; mine: Map<string, Entry>; now: Map<string, Entry>; bef
  * What bringing back a state, or one file of it, would do to the disk as it is now. A path is only ever
  * overwritten or deleted when its present content is in our store by then; the rest is listed as blocked.
  */
-export async function planOf($: EngineInterface, v: Vault, id: string, only: string, session: string, base: string): Promise<Work | undefined> {
+export async function planOf($: EngineInterface, v: Vault, id: string, only: string, session: string, base: string, isAll = false): Promise<Work | undefined> {
   const s = await load($, v, id)
   if (!s) return undefined
   const later = s.after ? [...(await ofTree($, v, refOf(id, 'nach'))).keys()] : []
   const now = await presentOf($, v, indexOf(v, session), s.before, s.blind, new Set([...s.entries.keys(), ...later]), base)
-  const plan: Plan = { vault: v.dir, id, only, token: '', create: [], overwrite: [], remove: [], blocked: [] }
+  const plan: Plan = { vault: v.dir, id, only, token: '', create: [], overwrite: [], remove: [], blocked: [], later: [], isAll }
   const made = new Set(s.after ? later.filter(p => !s.entries.has(p)) : [])
   const wasAbsent = under(s.before.absent)
   // Rules of another version, or a list with holes: then only what this turn is known to have made may go.
@@ -484,6 +534,15 @@ export async function planOf($: EngineInterface, v: Vault, id: string, only: str
     else (is ? plan.overwrite : plan.create).push(path)
   }
   for (const path of now.entries.keys()) if (!s.entries.has(path) && (!only || path === only) && (made.has(path) || wasAbsent(path) || (isSure && s.before.mode !== 'einzeln'))) plan.remove.push(path)
+  if (s.after && !only && !isAll) {
+    // What only changed after the turn is somebody else's work, or a later turn's: it is named, and left alone unless asked for.
+    const own = new Set((await changesOf($, v, `${refOf(id, 'vor')}^{tree}`, `${refOf(id, 'nach')}^{tree}`)).map(c => c.path))
+    const keepOwn = (paths: string[]) => { const mine = paths.filter(p => own.has(p)); plan.later?.push(...paths.filter(p => !own.has(p))); return mine }
+    plan.create = keepOwn(plan.create)
+    plan.overwrite = keepOwn(plan.overwrite)
+    plan.remove = keepOwn(plan.remove)
+    plan.later?.sort()
+  }
   await block($, v, plan)
   plan.token = await hashOf(JSON.stringify([plan.create, plan.overwrite, plan.remove].map(paths => paths.map(p => [p, now.entries.get(p)?.sha, now.entries.get(p)?.mode]))))
   return { plan, mine: s.entries, now: now.entries, before: s.before }
@@ -543,7 +602,7 @@ async function modesOf($: EngineInterface, v: Vault, paths: string[]): Promise<M
 
 /** Carries out a plan the person has seen. The state it replaces is kept first, as a state of its own. */
 export async function restore($: EngineInterface, v: Vault, shown: Plan, o: { id: string; session: string; base: string; at: number }): Promise<{ done: number; failed: string[] } | { changed: Plan } | undefined> {
-  const work = await planOf($, v, shown.id, shown.only, o.session, o.base)
+  const work = await planOf($, v, shown.id, shown.only, o.session, o.base, shown.isAll)
   if (!work) return undefined
   const { plan, mine, now } = work
   if (plan.token !== shown.token) return { changed: plan }
@@ -563,7 +622,7 @@ export async function restore($: EngineInterface, v: Vault, shown: Plan, o: { id
   const modes = await modesOf($, v, hit)
   const label = plan.only ? nameOf(`/${plan.only}`) : work.before.prompt
   const before: Before = { v: RULES, at: o.at, prompt: `Vor dem Zurückholen: ${label}`, kind: 'rettung', session: o.session, mode: 'einzeln', hasHoles: true, absent: plan.create, tight: [...modes].filter(([, mode]) => isTightMode(mode)).map(([p]) => p), notes: ['Gesichert ist nur, was das Zurückholen überschrieben oder gelöscht hat'] }
-  await save($, { v, id: o.id, index, before, paths: new Set(hit), blind: [], tree: await treeWith(now, hit) })
+  await save($, { v, id: o.id, before, blind: [], tree: await treeWith(now, hit) })
   if ((await standsOf($, v)).every(s => s.id !== o.id)) throw new GitError('the safety copy is missing')
 
   if (!(await hasRoot($, v))) await $.process.run(['mkdir', '-p', '--', v.root], { cwd: v.dir })
@@ -622,13 +681,71 @@ export async function expire($: EngineInterface, v: Vault, now: number, days: nu
   const all = await standsOf($, v)
   const old = all.filter(s => now - s.before.at > days * 86_400_000)
   for (const s of old) await dropStand($, v, s.id)
+  if (!(await isIdle($, v, now))) return
   const indexes = (await $.fs.list(v.dir)).filter(e => e.name.startsWith('index-'))
-  // Another session may be at work here; its objects are not under any state yet.
-  if (indexes.some(e => now - e.mtimeMs < 3_600_000)) return
   if (all.length === old.length) return removeVault($, v)
   const stale = indexes.filter(e => now - e.mtimeMs > 86_400_000).map(e => join(v.dir, e.name))
   if (stale.length) await $.process.run(['rm', '-f', '--', ...stale])
   if (old.length) await git($, v, ['prune', '--expire=1.hour.ago'], { cwd: v.dir, timeoutMs: 60_000 })
+}
+
+/** Takes a vault away at once that a turn left empty, unless another session has something in it. */
+export async function dropEmpty($: EngineInterface, v: Vault, session: string, now: number): Promise<void> {
+  if ((await standsOf($, v)).length || (await busyIn($, v, now, session)).length) return
+  if ((await $.fs.list(v.dir)).some(e => e.name.startsWith('index-') && !e.name.startsWith(`index-${session}`))) return
+  await removeVault($, v)
+}
+
+/** Whether the places are known well enough to remove anything by them. */
+const isPlaced = (p: Places) => p.home.startsWith('/') && p.home !== '/' && p.config.startsWith('/') && p.config !== '/' && p.base === join(p.config, 'krabben/rettungsring') && foreignOf(p.home, { ...p, root: '', temps: [] }) === undefined
+
+/**
+ * Whether this is a vault of an earlier version whose folder would get none today: a throwaway folder, or one of the
+ * system or of Claude Code. The folders this machine names as temporary are left out here, for a setting may be wrong.
+ */
+export async function isLeftover($: EngineInterface, v: Vault & { isOld: boolean }, p: Places, now: number): Promise<boolean> {
+  if (!v.isOld || !isPlaced(p) || dirOf(v.dir) !== p.base || resolve('/', v.root) !== v.root) return false
+  if (nameOf(v.dir) !== (await hashOf(v.root)) || !foreignOf(v.root, { ...p, temps: [] })) return false
+  return isIdle($, v, now)
+}
+
+/** Removes such a vault. Only ever after the person said so. */
+export async function dropForeign($: EngineInterface, v: Vault & { isOld: boolean }, p: Places, now: number): Promise<boolean> {
+  if (!(await isLeftover($, v, p, now))) return false
+  await removeVault($, v)
+  return true
+}
+
+/** The room all vaults take together, in KB; undefined where it cannot be told. */
+export async function roomOf($: EngineInterface, base: string): Promise<number | undefined> {
+  const out = await $.process.run(['du', '-sk', base], { timeoutMs: 20_000, env: { LC_ALL: 'C' } }).catch(() => undefined)
+  const kb = Number.parseInt(out?.stdout ?? '', 10)
+  return out?.exitCode === 0 && Number.isFinite(kb) ? kb : undefined
+}
+
+/**
+ * Keeps all vaults together within bounds. Empty ones go first, then the oldest states; the newest state of each
+ * folder, everything of the last day and vaults in use stay, even where that is over the limit.
+ */
+export async function squeeze($: EngineInterface, p: Places, now: number, inLine: <T>(work: () => Promise<T>) => Promise<T>): Promise<void> {
+  const isOver = async () => ((await roomOf($, p.base)) ?? 0) > LIMITS.totalKb
+  if (!isPlaced(p) || !(await isOver())) return
+  const old: { v: Vault; id: string; at: number }[] = []
+  for (const v of await allVaults($, p.base)) await inLine(async () => {
+    if (!(await isIdle($, v, now))) return
+    const all = await standsOf($, v)
+    if (!all.length) await removeVault($, v)
+    old.push(...all.slice(1).filter(s => now - s.before.at > 24 * HOUR).map(s => ({ v, id: s.id, at: s.before.at })))
+  }).catch(() => undefined)
+  old.sort((a, b) => a.at - b.at)
+  while (old.length && (await isOver())) {
+    const part = old.splice(0, Math.max(5, Math.ceil(old.length / 4)))
+    for (const v of new Set(part.map(s => s.v))) await inLine(async () => {
+      if (!(await isIdle($, v, now))) return
+      for (const s of part) if (s.v === v) await dropStand($, v, s.id)
+      await git($, v, ['prune', '--expire=1.hour.ago'], { cwd: v.dir, timeoutMs: 60_000 })
+    }).catch(() => undefined)
+  }
 }
 
 export async function removeVault($: EngineInterface, v: Vault): Promise<void> {
