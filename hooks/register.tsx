@@ -528,6 +528,13 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" gap={1}>
         {head('Rettungsring', list.length ? `${list.length === 1 ? '1 Stand' : `${list.length} Stände`}, aufbewahrt für ${days === 1 ? '1 Tag' : `${days} Tage`}` : keeps ? 'Noch keine Stände. Der erste entsteht, sobald Claude etwas ändert.' : 'Die Zeitmaschine ist ausgeschaltet.')}
         {note}
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button key="neu" onPress={() => step($, async () => { await refresh($); await measure($) })}>{LABELS.reload}</Button>
+          {list.length > 0 && <Button key="leeren" onPress={() => step($, () => askWipe($))}>{LABELS.wipe}</Button>}
+          {space.vaults > 0 && <Button key="aufraeumen" onPress={() => step($, () => askTidy($))}>{LABELS.tidy}</Button>}
+          {(space.leftovers ?? 0) > 0 && <Button key="reste" onPress={() => update($, view, (): View => ({ kind: 'reste', count: space.leftovers ?? 0 }))}>{LABELS.leftovers}</Button>}
+        </Box>
+        {space.vaults > 0 && <Text key="speicher" dimColor wrap="wrap">{`Speicher: ${sizeText(space.kb)} in ${space.vaults === 1 ? '1 Ordner' : `${space.vaults} Ordnern`}, über alle Projekte`}</Text>}
         {list.slice(0, MAX_ROWS).map(s => (
           <Box key={`stand:${s.vault}:${s.id}`} flexDirection="row" alignItems="center" gap={1}>
             <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
@@ -538,13 +545,6 @@ export const register: Register = (on, options) => {
           </Box>
         ))}
         {list.length > MAX_ROWS && <Text dimColor>{`und ${list.length - MAX_ROWS} ältere`}</Text>}
-        <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="neu" onPress={() => step($, async () => { await refresh($); await measure($) })}>{LABELS.reload}</Button>
-          {list.length > 0 && <Button key="leeren" onPress={() => step($, () => askWipe($))}>{LABELS.wipe}</Button>}
-          {space.vaults > 0 && <Button key="aufraeumen" onPress={() => step($, () => askTidy($))}>{LABELS.tidy}</Button>}
-          {(space.leftovers ?? 0) > 0 && <Button key="reste" onPress={() => update($, view, (): View => ({ kind: 'reste', count: space.leftovers ?? 0 }))}>{LABELS.leftovers}</Button>}
-        </Box>
-        {space.vaults > 0 && <Text key="speicher" dimColor wrap="wrap">{`Speicher: ${sizeText(space.kb)} in ${space.vaults === 1 ? '1 Ordner' : `${space.vaults} Ordnern`}, über alle Projekte`}</Text>}
         <Text dimColor wrap="wrap">Dateien mit Schlüsseln, wie .env, werden nie kopiert. Übersprungen werden auch node_modules, Build-Ordner, Caches, Filme, Ton, Archive und alles über 5 MB.</Text>
         {wait}
       </Box>

@@ -1,6 +1,6 @@
 {
   "name": "rettungsring",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Eine Krabbe sichert deine Dateien, bevor Claude sie ändert, holt frühere Stände zurück und hält Befehle an, die etwas zerstören",
   "author": { "name": "RON-000000" },
   "license": "MIT",
